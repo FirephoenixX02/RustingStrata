@@ -27,6 +27,23 @@ void main() {
     [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
     // Four super-blocks per step so their loads overlap; the sums keep their order.
     uint s = 0, nsb = p.cols >> 8;
+    if (T == 0) {
+        // F32 (CUDA gcn_f32_matvec_rows_chunk): load two super-blocks of W and X before their products so their
+        // loads overlap. Same products in the same order as step(), so the result is bit-identical.
+        for (; s + 2 <= nsb; s += 2) {
+            float v[2][8], xv[2][NT][8];
+            [[unroll]] for (uint j = 0; j < 2; j++) {
+                deq8(p.w, row * rowb(p.cols) + (s + j) * SBB, lane, v[j]);
+                [[unroll]] for (uint t = 0; t < NT; t++) {
+                    uint o = t * p.xs + (s + j) * 256 + lane * 8;
+                    [[unroll]] for (uint i = 0; i < 8; i++) xv[j][t][i] = p.x.v[o + i];
+                }
+            }
+            [[unroll]] for (uint j = 0; j < 2; j++) [[unroll]] for (uint t = 0; t < NT; t++)
+                acc[t] += v[j][0] * xv[j][t][0] + v[j][1] * xv[j][t][1] + v[j][2] * xv[j][t][2] + v[j][3] * xv[j][t][3]
+                        + v[j][4] * xv[j][t][4] + v[j][5] * xv[j][t][5] + v[j][6] * xv[j][t][6] + v[j][7] * xv[j][t][7];
+        }
+    }
     for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) step(row, lane, s + j, acc);
     for (; s < nsb; s++) step(row, lane, s, acc);
     if ((p.cols & 255) > lane * 8) step(row, lane, nsb, acc);

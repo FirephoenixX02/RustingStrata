@@ -25,8 +25,20 @@ void ld(uint tok, uint kh, uint vh, uint j, uint s, out vec4 k4[NC], out vec4 q4
         k4[i] = FV4(uint64_t(Y)).v[(yt + p.nk * dk + kh * dk) / 4 + s + L * i];
         q4[i] = need_q ? FV4(uint64_t(Y)).v[(yt + kh * dk) / 4 + s + L * i] : vec4(0.0);
     }
-    g = GG.v[tok * p.nv + vh]; b = BT.v[tok * p.nv + vh]; v = Y.v[yt + 2 * p.nk * dk + vh * p.dv + j];
-    if (uint64_t(p.dtb) != 0) { g = softplus(g + p.dtb.v[vh]) * p.ga.v[vh]; b = sigmoid(b); }
+    v = Y.v[yt + 2 * p.nk * dk + vh * p.dv + j];
+    if (uint64_t(p.dtb) != 0) {
+        // The gates depend on the head only: one lane of each logical warp evaluates them and broadcasts.
+        g = 0.0; b = 0.0;
+        if (LANE == 0) {
+            g = softplus(GG.v[tok * p.nv + vh] + p.dtb.v[vh]) * p.ga.v[vh];
+            b = sigmoid(BT.v[tok * p.nv + vh]);
+        }
+        uint src0 = W64 ? (gl_SubgroupInvocationID & ~31u) : 0u;
+        g = subgroupShuffle(g, src0);
+        b = subgroupShuffle(b, src0);
+    } else {
+        g = GG.v[tok * p.nv + vh]; b = BT.v[tok * p.nv + vh];
+    }
 }
 void main() {
     Y = p.y; SS = p.S; BT = p.beta; GG = p.g; OO = p.o;
