@@ -44,6 +44,8 @@ void main() {
     uint qr = min(q, p.t - 1), hr = min(h, p.nh - 1);  // inactive tasks still form a safe address below
     uint pos0 = uint(p.step.v[0]), last_max = pos0 + p.q_off + min(q0 + p.bq, p.t) - 1, last_q = pos0 + p.q_off + q;
     uint kvd = p.nkv * HD, kvo = kvh * HD;
+    bool hm = uint64_t(p.qm) != 0;
+    uint mrow = live && hm ? (p.q_off + q) * p.mw : 0u;
     float qv[8], acc[8], m = 0.0, l = 0.0;
     bool first = true;
     [[unroll]] for (uint j = 0; j < PER; j++) {
@@ -63,17 +65,22 @@ void main() {
             sv[i] = ok ? float16_t(ldkv_v(p.vc, off, HD)) : float16_t(0.0);
         }
         barrier();
-        if (live) for (uint r = 0; r < BK; r++) {
+        // BK divides 128 and k0 is BK-aligned, so one mask word covers this tile for the task.
+        uint mword = live && hm ? p.qm.v[mrow + (k0 >> 7u)] : ~0u;
+        bool masked = hm && mword != ~0u;
+        if (live && mword != 0u) for (uint r = 0; r < BK; r++) {
             uint k = k0 + r;
-            if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + q, k))) continue;
+            if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (masked && ((mword >> ((k >> 2) & 31u)) & 1u) == 0u)) continue;
             float s = 0.0;
             [[unroll]] for (uint j = 0; j < PER; j++) s += qv[j] * float(sk[r * HD + tq_idx(j, lane, KV_MODE)]);
             s = W64 ? warp_sum(s) : subgroupAdd(s);
-            float mn = first ? s : max(m, s), c = first ? 0.0 : expf_(m - mn), e = expf_(s - mn);
+            float c, e;
+            if (first) { c = 0.0; e = 1.0; m = s; }
+            else if (s > m) { c = expf_(m - s); e = 1.0; m = s; }
+            else { c = 1.0; e = expf_(s - m); }
             l = first ? e : fma(l, c, e);
             first = false;
             [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, float(sv[r * HD + tq_idx(j, lane, VKV_MODE)]), acc[j] * c);
-            m = mn;
         }
     }
     if (!live) return;
