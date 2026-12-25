@@ -11,11 +11,12 @@
 | **Fork repo** | `https://github.com/FirephoenixX02/RustingStrata` (working tree README) |
 | **Upstream** | `https://github.com/RustingStudio/RustingStrata` |
 | **Base / merge-base** | `29d5097c` (`Reuse GPU prompt prefixes and report failed loads, memory errors and disabled drafts`) |
-| **Current local `main`** | `baab6641` (`vulkan: stage DeltaNet K/Q/V blocks in shared memory`) |
+| **Current local `main`** | `baab6641` (code tip) + documentation commits `ab9d83b8`, `81989fc4` |
 | **Published `origin/main`** | `11bacfe0` (first 13 Vulkan optimizations) |
-| **Commits ahead of base** | 18 |
+| **Commits ahead of base** | 18 code commits + fork-tracking docs |
 | **Last update** | 2026-12-26 |
-| **Target device** | AMD Radeon Pro VII / MI50 (gfx906, RADV Vega20), Vulkan |
+| **Target GPU** | AMD Radeon Pro VII / MI50 (gfx906, RADV Vega20), Vulkan |
+| **Target CPU** | Intel Xeon Gold 6240R (Cascade Lake-SP, 24C/48T, AVX-512/VNNI, 35.75 MiB L3), see Hardware Targets |
 | **Validation model** | Qwen4-35B-A3B Uncensored AD-Q4_K_M on Vulkan, greedy bench with MTP |
 
 ## Summary
@@ -26,6 +27,35 @@ Qwen4exp hyper-connections and Gated DeltaNet, fewer/cheaper launches, and prefi
 
 The fork currently has **18 commits ahead of base**, all validated against the relevant kernel tests and Qwen4-35B-A3B
 Q4_K_M bench runs. MTP draft acceptance remained **384/384** across the bench runs.
+
+This fork also targets the **Intel Xeon Gold 6240R** host CPU (the GPU expert worker / CPU MoE side), with CPU
+optimizations tracked here as they land.
+
+## Hardware Targets
+
+### GPU: AMD Radeon Pro VII / Instinct MI50 (gfx906, Vega 20)
+
+- Vulkan/RADV, wave64, no cooperative-matrix support; target of the 18 committed Vulkan optimizations above.
+
+### CPU: Intel Xeon Gold 6240R (Cascade Lake-SP)
+
+From `lscpu` (2026-12-26):
+
+| Property | Value |
+|---|---|
+| Model | Intel(R) Xeon(R) Gold 6240R CPU @ 2.40GHz (family 6, model 85, stepping 7) |
+| Topology | 1 socket, 24 cores, 48 threads (SMT2), 1 NUMA node; CPUs 0-47 online |
+| Clocks | 2.40 GHz base, 4.00 GHz max turbo (current scaling 61%; per-CPU MHz varies) |
+| L1d / L1i | 32 KiB / 32 KiB per core (768 KiB total each; 64 B line, 8/8-way) |
+| L2 | 1 MiB per core (24 MiB total; 16-way) |
+| L3 | 36,608 KiB (~35.75 MiB) shared, 11-way |
+| Memory | 6-channel DDR4; ~140 GB/s max theoretical memory bandwidth (user-provided target); 187 GiB visible RAM |
+| ISA flags | SSE4.2, AVX, AVX2, FMA, BMI1/2, AVX-512 F/DQ/CD/BW/VL, AVX-512 VNNI (no native AVX-512 BF16/FP16) |
+| Other | Microcode 0x5003901; VT-x, hyperthreading |
+
+CPU optimization scope for this fork (future commits): CPU expert worker paths and CPU MoE kernels, AVX-512 /
+AVX-512 VNNI vectorization, 24C/48T threading/affinity, L2/L3 cache blocking, and memory-bandwidth-aware streaming for
+the 6-channel DDR4 host. These CPU changes are **not yet committed**; the inventory below is the current Vulkan set.
 
 ## Commit Inventory (oldest -> newest)
 
