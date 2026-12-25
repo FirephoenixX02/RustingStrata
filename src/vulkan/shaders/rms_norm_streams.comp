@@ -3,7 +3,8 @@ layout(local_size_x = 256) in;
 #include "common.glsl"
 // Workgroup r = token t * hc + stream c: out[r] = rmsnorm(x[r]) * w[c], with the bits of rms_norm on each stream.
 // With xq not null, the stream row is also quantized into the quant_xq layout of nt rows of hc * n.
-layout(push_constant) uniform P { F32 x; F32 w; F32 o; U32 xq; uint n; uint hc; float eps; } p;
+// With q8 not null, it is also quantized into the quant_q8 layout of nt rows of hc * n (for gemmi).
+layout(push_constant) uniform P { F32 x; F32 w; F32 o; U32 xq; U32 q8; uint n; uint hc; float eps; } p;
 void main() {
     uint r = gl_WorkGroupID.x, c = r % p.hc, o = r * p.n, wo = c * p.n;
     float s = 0.0;
@@ -20,11 +21,38 @@ void main() {
         [[unroll]] for (uint j = 0; j < 4; j++) p.o.v[o + i + 256 * j] = v[j];
     }
     for (; i < p.n; i += 256) p.o.v[o + i] = p.x.v[o + i] * sc * p.w.v[wo + i];
-    if (uint64_t(p.xq) != 0) {
+    bool has_xq = uint64_t(p.xq) != 0, has_q8 = uint64_t(p.q8) != 0;
+    if (has_xq || has_q8) {
         memoryBarrierBuffer();
         barrier();
         uint t = r / p.hc, c = r % p.hc, d = t * p.hc * p.n + c * p.n;
-        quant_x(p.o, o, p.n, F32(0ul), 0.0, F32(0ul), p.xq, d / 4u,
+        if (has_xq) quant_x(p.o, o, p.n, F32(0ul), 0.0, F32(0ul), p.xq, d / 4u,
                 F32(uint64_t(p.xq) + uint64_t(gl_NumWorkGroups.x / p.hc) * p.hc * p.n), d / 32u, F32(0ul), 0);
+        if (has_q8) {
+            uint tid = gl_LocalInvocationID.x, cols = p.hc * p.n, row = t * (cols * 11u / 32u), base = c * p.n;
+            for (uint i = tid * 16u; i < p.n; i += 256u * 16u) {
+                float v[16], mx = 0.0;
+                [[unroll]] for (uint j = 0; j < 16; j++) { v[j] = p.o.v[o + i + j]; mx = max(mx, abs(v[j])); }
+                float dd, id;
+                if (LLAMA_Q8) {
+                    float sv = 0.0; uint si = 1u << 30;
+                    [[unroll]] for (uint j = 0; j < 16; j++) if (abs(v[j]) == mx && si > i + j) { sv = v[j]; si = i + j; }
+                    [[unroll]] for (uint o2 = 1; o2 < 16; o2 <<= 1) {
+                        float ov = subgroupShuffleXor(sv, o2); uint oi = subgroupShuffleXor(si, o2);
+                        if (abs(ov) > abs(sv) || (abs(ov) == abs(sv) && oi < si)) { sv = ov; si = oi; }
+                    }
+                    id = sv != 0.0 ? rcp_d(-127.0, sv) : 0.0;
+                    dd = sv != 0.0 ? rcp_d(1.0, id) : 0.0;
+                } else {
+                    mx = max(mx, subgroupShuffleXor(mx, 1));
+                    dd = rcp_d(mx, 127.0); id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0;
+                }
+                int q[16], sum = 0;
+                [[unroll]] for (uint j = 0; j < 16; j++) { q[j] = int(roundEven(v[j] * id)); sum += q[j]; }
+                [[unroll]] for (uint j = 0; j < 4; j++) p.q8.v[row + (base + i) / 4u + j] = pack4(q[4 * j], q[4 * j + 1], q[4 * j + 2], q[4 * j + 3]);
+                if ((tid & 1u) == 0u) p.q8.v[row + cols / 4u + (base + i) / 32u] = floatBitsToUint(dd);
+                p.q8.v[row + cols / 4u + cols / 32u + (base + i) / 16u] = floatBitsToUint(dd * float(sum));
+            }
+        }
     }
 }

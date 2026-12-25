@@ -2383,6 +2383,34 @@ fn hc_up_mix_q_matches_gemv_then_hc_mix_q() {
     }
 }
 
+/// `rms_norm_streams_q8` fuses the norm and leaves the q8 prefill layout cached for two `SAME_X` GEMMs, with the
+/// same bits as the unfused norm and separately quantized GEMMs.
+#[test]
+fn rms_norm_streams_q8_matches_unfused_prefill_gemm() {
+    let (n, hc, nt, rows) = (512usize, 4usize, 3usize, 64usize);
+    let cols = hc * n;
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if !gpu.int8_gemm(GgmlType::Q8_0) { eprintln!("SKIP {bk}: Q8_0 has no int8 GEMM"); continue; }
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let data = random_tensor(GgmlType::Q8_0, rows, cols, 17);
+        let w = gpu.upload(&Tensor { ty: GgmlType::Q8_0, rows, cols, data: &data, scale: 0.25 }).unwrap();
+        let x = up(gpu, &xs(nt * cols + 5)[5..]);
+        let wg = up(gpu, &xs(cols + 3)[3..].iter().map(|v| 1.0 + v).collect::<Vec<f32>>());
+        let (oref, y1ref, y2ref) = (gpu.zeros::<f32>(nt * cols).unwrap(), gpu.zeros::<f32>(nt * rows).unwrap(), gpu.zeros::<f32>(nt * rows).unwrap());
+        gpu.rms_norm_streams(x.addr(), wg.addr(), oref.addr(), n, hc, nt, 1e-6, 0).unwrap();
+        gpu.gemm_dense(&w, nt, oref.addr(), cols, y1ref.addr(), rows, 0).unwrap();
+        gpu.gemm_dense(&w, nt, oref.addr(), cols, y2ref.addr(), rows, 0).unwrap();
+        let (o, y1, y2) = (gpu.zeros::<f32>(nt * cols).unwrap(), gpu.zeros::<f32>(nt * rows).unwrap(), gpu.zeros::<f32>(nt * rows).unwrap());
+        if !gpu.rms_norm_streams_q8(x.addr(), wg.addr(), o.addr(), n, hc, nt, 1e-6).unwrap() { eprintln!("SKIP: {bk} has no rms_norm_streams_q8"); continue; }
+        gpu.gemm_dense(&w, nt, o.addr(), cols, y1.addr(), rows, SAME_X).unwrap();
+        gpu.gemm_dense(&w, nt, o.addr(), cols, y2.addr(), rows, SAME_X).unwrap();
+        assert_eq!(bits(down(gpu, &o)), bits(down(gpu, &oref)), "{bk} norm out");
+        assert_eq!(bits(down(gpu, &y1)), bits(down(gpu, &y1ref)), "{bk} first GEMM");
+        assert_eq!(bits(down(gpu, &y2)), bits(down(gpu, &y2ref)), "{bk} second GEMM");
+    }
+}
+
 /// Few-row F32 dense matrices with many positions use the chunked gemv_f path on Vulkan and match the full f32 dot.
 #[test]
 fn few_row_float_gemm_matches_reference() {

@@ -1902,9 +1902,22 @@ impl Backend for Vk {
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
         let fuse = xq != 0 && n % 32 == 0 && hc > 0;
         let q = if fuse { xq } else { 0 };
-        self.run("rms_norm_streams", &[], [nt * hc, 1, 1], &[&x, &w, &out, &q, &(n as u32), &(hc as u32), &eps])?;
+        self.run("rms_norm_streams", &[self.0.llama], [nt * hc, 1, 1], &[&x, &w, &out, &q, &0u64, &(n as u32), &(hc as u32), &eps])?;
         if xq != 0 && !fuse { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
         Ok(())
+    }
+    fn rms_norm_streams_q8(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<bool> {
+        let cols = hc * n;
+        let step = if self.0.llama != 0 { 256 } else { 32 };
+        if hc == 0 || nt == 0 || !cols.is_multiple_of(128) || n % step != 0 { return Ok(false); }
+        let mut q8 = self.q8_mutex(nt, cols).lock().unwrap();
+        let need = nt * (cols + cols / 8 + cols / 4);
+        if q8.0.len() < need { q8.0 = self.alloc(need)?; }
+        let qptr = q8.0.addr();
+        self.run("rms_norm_streams", &[self.0.llama], [nt * hc, 1, 1],
+            &[&x, &w, &out, &0u64, &qptr, &(n as u32), &(hc as u32), &eps])?;
+        q8.1 = Some([out, cols as u64, nt as u64, cols as u64]);
+        Ok(true)
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
@@ -2326,7 +2339,7 @@ impl Backend for Vk {
             self.hc_mix(xn, g, out, n, hc, nt)?;
             return if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) };
         }
-        self.run("hc_mix_q", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &xq, &(n as u32), &(hc as u32), &(nt as u32)])
+        self.run("hc_mix_q", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &xq, &(n as u32), &(hc as u32), &(nt as u32)])
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
@@ -2346,7 +2359,7 @@ impl Backend for Vk {
         }
         let fuse = xq != 0 && n % 32 == 0;
         let q = if fuse { xq } else { 0 };
-        self.run("hc_write_norm", &[], [nt, 1, 1], &[&r, &out, &inj, &w, &xn, &q, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
+        self.run("hc_write_norm", &[self.0.llama], [nt, 1, 1], &[&r, &out, &inj, &w, &xn, &q, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
         if xq != 0 && !fuse { self.quant_xq(xn, hc * n, hc * n, nt, xq)?; }
         Ok(())
     }
