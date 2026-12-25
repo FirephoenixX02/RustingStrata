@@ -77,16 +77,86 @@ with a suffix scan over the histogram). The attempt was **not committed and has 
 Reason: the kernel caused a Vulkan driver hard crash (`radv: GPUVM fault detected`, lost logical device/context) during
 the QSA tests. Do **not** port or re-try this optimization unless it is redesigned and validated from scratch.
 
-### Other MI50 items not yet ported
+## Missing Optimizations to Port from llama.cpp-MI50
 
-These larger/riskier MI50 changes remain open and are not part of the current fork commits:
+The following list is derived from the donor fork `../llama.cpp-MI50` (`gfx906/mi50-optimization`,
+`FORK_TRACKING.md` and current commits). Status is relative to the 18 Vulkan commits above; items marked
+"partial/covered" need no direct port unless a gap is found on Vulkan.
 
-- Vulkan weight repack/planar layouts, including MXFP4 repack and Q2_0/Q2_K plane work.
-- Full register-blocked / dedicated F32 GEMM path (the existing chunked few-row `gemv_f` path is committed).
-- Full software-pipelined attention (prefill attention currently has mask/softmax fast paths and transposed half2 tiles).
-- Vectorized RMSNorm with exact summation-order preservation.
-- Radix top-k / topk_rows redesign (see the explicitly rejected `qsa_select` attempt above).
-- MoE route caching / additional multi-matrix sibling matvec grouping.
+### 1. Weight repack / planar layouts (largest remaining item)
+
+MI50's main decode win is a load-time weight repack buffer type with plane layouts, used by coalesced matvecs,
+repacked MMQ prefill GEMMs, MoE and fused gate/up paths. Not started on Vulkan.
+
+- **Core repack infrastructure and plane layouts**
+  - Q4_K/Q5_K/Q6_K/Q8_0/Q3_K/Q5_1/Q4_0/IQ-family weight repacking into nibble/scale/superblock planes (`GGML_CUDA_REPACK`, per-type switches).
+  - Repacked `MUL_MAT` decode matvec and repacked int8 MMQ tile GEMM for prefill.
+  - Repacked MoE / 3D expert-stack and 2D weight × 3D activation broadcast support.
+  - Repacked gate/up/GLU fusion (`cuda: re-enable the repacked gate/up/GLU fusion`).
+  - Batched repacked decode columns / narrow batches / verify paths (`batched repacked matvec`, Q8_0 2–8 columns, Q5_K/Q6_K/Q8_0 `ncols`, small-batch paths up to 16 tokens).
+  - Repack MUL_MAT_ID route and activation cache; sibling matvec grouping; merged dense Q8_0/F32 matvecs sharing an activation; one-column broadcast folding; flattening contiguous `src1` slices.
+  - Repacked Q2_0/Q2_K planes: `9f3a607b89` (repack Q2_0/Q2_K), `574cb29be8` (drop per-half sums from Q2_0 matvec), `82c0b0b561` (split Q2 row over fewer lanes), `5bf0e99d4c` (keep two rows of the GEMM micro-tile live and factor Q2_0 epilogue), `e98e6ab1ff` (transpose Q2 GEMM LDS tiles), `c5519983a6` (batch decode columns in Q2 repacked matvec), plus the `xq` slot growth fix while capturing (`f72481a9a5`).
+  - MXFP4 repack (`5758ad7bc9`, 16 B split-half nibbles + 1 B e8m0 scale per 32-weight block) for dense/MoE decode, narrow batches, MMQ tiles and fused gate+up GLU.
+  - Related load-time BF16→F16 upload conversion repack (`d2685bff2`, relevant where the target has no fast BF16 compute; assess Vulkan applicability).
+
+**Why not yet:** this is a large upload/format/arena change touching weight storage, all decode/MMQ/MoE dispatch paths and graph caching. It needs a coordinated Vulkan layout, host upload path, kernel family and bit-exactness tests. The donor's gain is primarily decode bandwidth and prefill GEMM efficiency; on this Qwen4 run decode was mostly CPU-expert/handoff-bound, so measure on a GPU-resident model before investing here.
+
+### 2. Partial MoE tile column skip + wider MoE tile width
+
+- MI50 `da1f688d02`: skip dot-product columns at/past `j_sup` (partial MoE tile padding) for Q8_0/NVFP4 `J <= 64` DP4A tiles, and on GCN widen the MoE prefill tile width to `max(1.5 * mean, 32)` rounded to 16 from 4 tokens/expert (pp512 +42% on Ling-3.0-tiny Q8_0 MoE).
+- The Vulkan fork already has `2ed5b3bf` (skip padded rows in partial `gemmi` tiles), but not the column-side skip / wider MoE tile policy. Needs mapping to Vulkan `gemmi`/`gemmi_dp` tile lists and Q8_0/NVFP4 paths.
+
+### 3. F32 GEMM / F32 matvec paths
+
+- Full register-blocked F32 GEMM (`2595f8731`, 64×64 tile, 4×4 outputs/thread, k-major LDS float4) and skinny-M F32 GEMM (`98013f751`, M ≤ 16) plus plain-FMA F32 GEMM (`a0ce9cf3e`).
+- F32 matvec specializations: one wave per row for routers / GDN beta/alpha (`bc4c2bb17`), few long rows with one workgroup per row (`01f0e8c56`), all loads issued up front for K=2560 (`45794e4fa`), chunked `CH` float4 loads (`553e28205b`, CH=9/6/4) and extending the F32 NC range to 128 columns for few-row gates / 32 for routers.
+- `4406f1b71` F32 GEMM chunk destination-row-stride write fix; `b54d2b4d2` hipblas default (not directly applicable to Vulkan).
+
+**Partial/covered:** `06511878` already ported a chunked `gemv_f` path for dense float GEMMs with `rows <= 16`, `cols >= 2048` (chunks of 16 columns). The remaining gap is general-row F32 chunk/NC paths and a true register-blocked F32 GEMM. Beware bit-exactness: Vulkan float GEMM currently deliberately uses the f16-operand path (`gemm_f_dp`) to match cross-backend tolerances/tests; a real F32 GEMM changes the multiplication math and needs test/tolerance agreement.
+
+### 4. Attention / FATTN
+
+- Full software-pipelined KQ prefetch from MI50's tile kernel (`fattn-tile.cuh` SW-pipelined k-steps; hides ~31% LDS wait). Vulkan's scalar tile path already has mask/softmax fast paths and the transposed half2 K/V tile (`5b7b0907`), but not the full pipelined KQ loop.
+- Native `q8_0`/`q4_0` FATTN tile selection / in-kernel dequant decode tile (MI50 `2dedec7ed`, `5223e6bef`, and related FATTN work). **Mostly covered in Vulkan:** `KV_MODE`/`VKV_MODE` support f16, q8, q4, q2, q5 and turbo modes in the Vulkan attention kernels; only the MI50-specific FATTN tile/GQA scheduling differences remain to assess.
+- `kv_rows` per-slice/window list variants in tile/vector attention (`109b425b8`, `f39a975c7`); Vulkan uses its own window/step indexing, so only port if a concrete KV-row-list gap exists.
+- FATTN tile GQA-limit / occupancy tuning experiments were measured and mostly reverted in MI50; not a priority.
+
+### 5. GDN (Gated DeltaNet)
+
+- **Already covered/equivalent in Vulkan:** in-kernel DeltaNet gates (`11bacfe0`), fused conv/state/snapshot update (`ff2df503`, `conv_seq`), and GDN q/k l2 norm handled together by `l2_norm` over `2*nk` heads. MI50's GDN prologue gate (`1d129575f9`) is a CUDA graph fusion trade-off; Vulkan applies gates directly in `deltanet` and skips `ssm_gates` on the single-slot path.
+- **Possible remaining:** MI50's fused recurrent conv step for decode/verify (`7dc8d80bdc`, CONCAT + state-tail CPYs + SSM_CONV→SILU with GET_ROWS elision) and the gate `ADD→UNARY→MUL` + beta `SIGMOID` fusion (`38bb5ee050`). RustingStrata's `conv_silu`/`conv_seq` and `deltanet` cover the arithmetic in one launch for the normal paths; check rows-mode/per-slot table paths if the extra graph fusions matter.
+- **DeltaNet block staging** (`deltanet_seq` shared K/Q/V staging) was ported in `baab6641`; do not repeat.
+
+### 6. RMSNorm / norm + rope
+
+- MI50 vectorized `float4` RMSNorm and fused RMSNorm+MUL (`e65c33084`, `257a4eb74`) — Vulkan `rms_norm` already keeps four scalar loads in flight and has `rms_norm_q`/fused residual/RoPE/KV-store modes, but the donor's `float4` vectorization is not ported because changing the summation partition/order can break bit-exact cross-backend results. Port only with an exact-order-preserving design.
+- RMS_NORM + MUL + ROPE fusion for M-RoPE/IMRoPE (`eeba2cad3`, `d54cd025dd`) — Vulkan has `rms_norm` rope/KV fusion and a separate `rope_mrope` path; the combined M-RoPE/IMRoPE norm+mul+rope fusion is missing.
+- `rms_norm_streams_q8` / `hc_norm_xq` and `hc_up_mix_q8_0` are already ported in `50cecd2c`/`dbf91ed2`.
+
+### 7. Top-k / router / misc MoE
+
+- **Radix top-k parallel bin search** (`8355cd56d`, `c3a98910d2`): missing for sampling/top-k. The attempted QSA variant (`qsa_select`) is explicitly **not ported** (see below); any port must target the right consumer and be revalidated from scratch.
+- Deterministic radix top-k/gather variants from furnace round 2 (`01a6f0ce6`): missing if sampling top-k determinism/tie order needs the donor algorithm.
+- Router/top-k DPP lane-move butterfly (`42571eefb`): CUDA DP-specific, Vulkan already uses subgroup max/min reductions; likely not worth porting.
+- Shared-expert gate tail fusion (`0a03edf27`, guards `dbd94a61e`/`49fe0f131`): Vulkan has `moe_combine_seq` / shared-expert paths; verify whether any tail remains before porting.
+- `GET_ROWS` short-row packing (`84e34bd1d`) and dim-0 concat transpose (`d838f70a6`): RustingStrata has no ggml graph/GET_ROWS op; likely not applicable.
+
+### 8. Batching / cache / infrastructure items from the furnace port list
+
+These are mostly tied to the repacked/CUDA path; port only alongside item 1 or where a matching Vulkan path exists:
+
+- Small-batch/verify paths up to 16 tokens (`60456aa94`, `26b5ade28`), split-K/short-row Q8_0 and MoE GLU (`c9a3f602d`, `60456aa94`).
+- Q8_0 fused GLU and per-graph activation cache (`eeab2d030`); Q8_0/F32 multi-matvec grouping (`7d862d9fa`, `a8ee04e73`, `d162bc263`).
+- MoE route cache / direct in-kernel expert routing for `n_tokens <= 8` (`40c80a0c4`, `aa7196db7`).
+- `BF16 -> F16` upload repack (`d2685bff2`), per-type K-quant repack switches (`07b3f01f6`), HIP fast-math/compile flags and CUDA MMQ tile-table sweeps (`c040102e2`, `bc41cd8c18`, `db82d9b9ff`) are CUDA/HIP implementation details; only port if Vulkan has an equivalent knob.
+
+### 9. Explicitly NOT ported
+
+- **`qsa_select` parallel radix-select bin search.** The attempted replacement of the serial 256-bin scan in
+  `qsa_select.comp` caused a Vulkan driver hard crash (`radv: GPUVM fault detected`, lost logical device/context)
+  during the QSA tests. The change was **reverted completely and is not in any commit**; `qsa_select.comp` and
+  `qsa_select.spv` are back at their previous committed versions. Do not re-port this variant without a redesign and
+  fresh validation.
 
 ## Validation Commands Used
 
