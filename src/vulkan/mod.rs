@@ -58,6 +58,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
+    ("hc_write_norm", include_bytes!("spv/hc_write_norm.spv")),
+    ("rms_norm_streams", include_bytes!("spv/rms_norm_streams.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
@@ -1878,6 +1880,11 @@ impl Backend for Vk {
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
         self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
     }
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        self.run("rms_norm_streams", &[], [nt * hc, 1, 1], &[&x, &w, &out, &(n as u32), &(hc as u32), &eps])?;
+        if xq != 0 { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
+        Ok(())
+    }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
     }
@@ -2296,6 +2303,15 @@ impl Backend for Vk {
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
+    }
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
+        if (hc & 0x100) != 0 {
+            self.hc_write(r, out, inj, n, hc, nt, clear)?;
+            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
+        }
+        self.run("hc_write_norm", &[], [nt, 1, 1], &[&r, &out, &inj, &w, &xn, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
+        if xq != 0 { self.quant_xq(xn, hc * n, hc * n, nt, xq)?; }
+        Ok(())
     }
     #[cfg(feature = "cvec")]
     fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {

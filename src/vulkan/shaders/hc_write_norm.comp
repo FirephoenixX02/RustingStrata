@@ -1,0 +1,43 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Workgroup t = token: plain qwen4exp hyper-connection write into all hc streams, then rms_norm_streams of each
+// stream, then clear out when asked; the bits of hc_write followed by rms_norm_streams.
+layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 xn; uint n; uint hc; uint clear; float eps; } p;
+void main() {
+    uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, n = p.n, hc = p.hc;
+    uint ob = t * n, rb = t * hc * n;
+    for (uint c = 0; c < hc; c++) {
+        uint xo = rb + c * n, wo = c * n;
+        float gc = 2.0 * sigmoid(fdiv(p.inj.v[t * hc + c], float(hc)));
+        float s = 0.0;
+        uint i = tid;
+        for (; i + 768 < n; i += 1024) {
+            float a = p.r.v[xo + i] + p.out_.v[ob + i] * gc;
+            float b = p.r.v[xo + i + 256] + p.out_.v[ob + i + 256] * gc;
+            float cc = p.r.v[xo + i + 512] + p.out_.v[ob + i + 512] * gc;
+            float e = p.r.v[xo + i + 768] + p.out_.v[ob + i + 768] * gc;
+            p.r.v[xo + i] = a; p.r.v[xo + i + 256] = b;
+            p.r.v[xo + i + 512] = cc; p.r.v[xo + i + 768] = e;
+            s += a * a; s += b * b; s += cc * cc; s += e * e;
+        }
+        for (; i < n; i += 256) {
+            float a = p.r.v[xo + i] + p.out_.v[ob + i] * gc;
+            p.r.v[xo + i] = a;
+            s += a * a;
+        }
+        float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(n)) + p.eps));
+        for (i = tid; i + 768 < n; i += 1024) {
+            float v[4];
+            [[unroll]] for (uint j = 0; j < 4; j++) v[j] = p.r.v[xo + i + 256 * j] * sc * p.w.v[wo + i + 256 * j];
+            [[unroll]] for (uint j = 0; j < 4; j++) p.xn.v[xo + i + 256 * j] = v[j];
+        }
+        for (; i < n; i += 256) p.xn.v[xo + i] = p.r.v[xo + i] * sc * p.w.v[wo + i];
+        barrier();
+    }
+    if (p.clear != 0u) {
+        memoryBarrierBuffer();
+        barrier();
+        for (uint i = tid; i < n; i += 256) p.out_.v[ob + i] = 0.0;
+    }
+}

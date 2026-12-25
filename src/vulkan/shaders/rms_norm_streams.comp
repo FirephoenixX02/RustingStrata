@@ -1,0 +1,22 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Workgroup r = token t * hc + stream c: out[r] = rmsnorm(x[r]) * w[c], with the bits of rms_norm on each stream.
+layout(push_constant) uniform P { F32 x; F32 w; F32 o; uint n; uint hc; float eps; } p;
+void main() {
+    uint r = gl_WorkGroupID.x, c = r % p.hc, o = r * p.n, wo = c * p.n;
+    float s = 0.0;
+    uint i = gl_LocalInvocationID.x;
+    for (; i + 768 < p.n; i += 1024) {
+        float a = p.x.v[o + i], b = p.x.v[o + i + 256], cc = p.x.v[o + i + 512], e = p.x.v[o + i + 768];
+        s += a * a; s += b * b; s += cc * cc; s += e * e;
+    }
+    for (; i < p.n; i += 256) s += p.x.v[o + i] * p.x.v[o + i];
+    float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
+    for (i = gl_LocalInvocationID.x; i + 768 < p.n; i += 1024) {
+        float v[4];
+        [[unroll]] for (uint j = 0; j < 4; j++) v[j] = p.x.v[o + i + 256 * j] * sc * p.w.v[wo + i + 256 * j];
+        [[unroll]] for (uint j = 0; j < 4; j++) p.o.v[o + i + 256 * j] = v[j];
+    }
+    for (; i < p.n; i += 256) p.o.v[o + i] = p.x.v[o + i] * sc * p.w.v[wo + i];
+}
