@@ -117,6 +117,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
+    ("swiglu_q2", include_bytes!("spv/swiglu_q2.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
 ];
 
@@ -134,6 +135,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("rope_neox", include_bytes!("spv/rope_neox_nofp64.spv")),
     ("situ_q", include_bytes!("spv/situ_q_nofp64.spv")),
     ("swiglu_q", include_bytes!("spv/quant_xq_nofp64.spv")),
+    ("swiglu_q2", include_bytes!("spv/swiglu_q2_nofp64.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope_nofp64.spv")),
 ];
 
@@ -1848,6 +1850,12 @@ impl Backend for Vk {
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
         self.run("swiglu_q", &[self.0.llama], [n.div_ceil(256), rows, 1], &[&g, &xq, &u, &(n as u32), &(n as u32)])?;
         Ok(xq)
+    }
+    fn swiglu_q2(&self, a: (u64, u64, usize, usize, u64), b: (u64, u64, usize, usize, u64)) -> anyhow::Result<bool> {
+        let (nmax, rmax) = (a.2.max(b.2), a.3.max(b.3));
+        self.run("swiglu_q2", &[self.0.llama], [nmax.div_ceil(256), rmax, 2],
+                 &[&a.0, &a.1, &a.4, &b.0, &b.1, &b.4, &(a.2 as u32), &(a.3 as u32), &(b.2 as u32), &(b.3 as u32)])?;
+        Ok(true)
     }
     fn rms_norm(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         self.rms_norm_q(x, x_stride, w, out, out_stride, n, rows, eps, 0, 0)

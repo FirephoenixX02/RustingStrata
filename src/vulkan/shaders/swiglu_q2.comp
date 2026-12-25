@@ -1,0 +1,15 @@
+#version 460
+layout(local_size_x = 32) in;
+#include "common.glsl"
+// Two swiglu_q sets in one workgroup z: quant_x into each set's own int8 rows and scales.
+// Set z has rows rows_z of n_z values at g_z/u_z, with xq q_z (its scales after rows_z * n_z bytes).
+layout(push_constant) uniform P { F32 g0; F32 u0; U32 q0; F32 g1; F32 u1; U32 q1; uint n0; uint r0; uint n1; uint r1; } p;
+void main() {
+    uint z = gl_WorkGroupID.z, n = z == 0u ? p.n0 : p.n1, rows = z == 0u ? p.r0 : p.r1;
+    uint c = gl_WorkGroupID.x * 256u, t = gl_WorkGroupID.y;
+    if (c >= n || t >= rows) return;
+    F32 g = z == 0u ? p.g0 : p.g1, u = z == 0u ? p.u0 : p.u1;
+    U32 q = z == 0u ? p.q0 : p.q1;
+    quant_x(g, t * n + c, min(256u, n - c), F32(0ul), 0.0, u, q, (t * n + c) / 4u,
+            F32(uint64_t(q) + uint64_t(rows) * n), (t * n + c) / 32u, F32(0ul), 0);
+}

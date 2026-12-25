@@ -5810,8 +5810,9 @@ impl<'a> GpuModel<'a> {
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
                     if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
                     if fast { route()?; }
-                    // A backend whose batch runs in order (HIP) does the routed and the shared SwiGLU in one launch.
-                    let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !md.ty.float_x() && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
+                    // A backend whose batch runs in order (HIP) or closes with a barrier (Vulkan) does the routed and the
+                    // shared SwiGLU in one launch.
+                    let sw2 = !sh_gemm && rot.is_none() && (!g.batch_overlaps() || g.name() == "vulkan") && !md.ty.float_x() && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
                         && shared.as_ref().is_some_and(|s| !s.down.ty.float_x());
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
