@@ -59,6 +59,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
     ("hc_write_norm", include_bytes!("spv/hc_write_norm.spv")),
+    ("hc_mix_q", include_bytes!("spv/hc_mix_q.spv")),
     ("rms_norm_streams", include_bytes!("spv/rms_norm_streams.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
@@ -127,6 +128,7 @@ const SPV: &[(&str, &[u8])] = &[
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
+    ("hc_mix_q", include_bytes!("spv/hc_mix_q_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
@@ -2300,6 +2302,13 @@ impl Backend for Vk {
     fn hc_silu(&self, x: u64, sc: f32, n: usize) -> anyhow::Result<()> { self.run("hc_silu", &[], [n.div_ceil(256), 1, 1], &[&x, &sc, &(n as u32)]) }
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
+    }
+    fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
+        if xq == 0 || (hc & 0x100) != 0 || n == 0 {
+            self.hc_mix(xn, g, out, n, hc, nt)?;
+            return if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) };
+        }
+        self.run("hc_mix_q", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &xq, &(n as u32), &(hc as u32), &(nt as u32)])
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])

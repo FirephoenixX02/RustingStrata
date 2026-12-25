@@ -1,0 +1,24 @@
+#version 460
+layout(local_size_x = 32) in;
+#include "common.glsl"
+// Workgroup (256 values of row t): plain qwen4exp hc_mix then quant_xq of the mixed row, bits of the two launches.
+layout(push_constant) uniform P { F32 xn; F32 g; F32 out_; U32 xq; uint n; uint hc; uint nt; } p;
+void main() {
+    uint t = gl_WorkGroupID.y, c = gl_WorkGroupID.x * 256u;
+    if (c >= p.n) return;
+    uint i = c + gl_LocalInvocationID.x * 8u;
+    if (i < p.n) {
+        uint b = t * p.hc * p.n + i;
+        float s[8];
+        [[unroll]] for (uint j = 0; j < 8; j++) s[j] = 0.0;
+        for (uint k = 0; k < p.hc; k++) {
+            uint o = b + k * p.n;
+            [[unroll]] for (uint j = 0; j < 8; j++) s[j] += fdiv(p.xn.v[o + j] * sigmoid(p.g.v[o + j]), float(p.hc));
+        }
+        [[unroll]] for (uint j = 0; j < 8; j++) p.out_.v[t * p.n + i + j] = s[j];
+    }
+    memoryBarrierBuffer();
+    barrier();
+    quant_x(p.out_, t * p.n + c, min(256u, p.n - c), F32(0ul), 0.0, F32(0ul), p.xq, (t * p.n + c) / 4u,
+            F32(uint64_t(p.xq) + uint64_t(p.nt) * p.n), (t * p.n + c) / 32u, F32(0ul), 0);
+}
