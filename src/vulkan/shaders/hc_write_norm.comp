@@ -3,7 +3,8 @@ layout(local_size_x = 256) in;
 #include "common.glsl"
 // Workgroup t = token: plain qwen4exp hyper-connection write into all hc streams, then rms_norm_streams of each
 // stream, then clear out when asked; the bits of hc_write followed by rms_norm_streams.
-layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 xn; uint n; uint hc; uint clear; float eps; } p;
+// With xq not null, each stream row is also quantized into the quant_xq layout of nt rows of hc * n.
+layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 xn; U32 xq; uint n; uint hc; uint clear; float eps; } p;
 void main() {
     uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, n = p.n, hc = p.hc;
     uint ob = t * n, rb = t * hc * n;
@@ -33,6 +34,12 @@ void main() {
             [[unroll]] for (uint j = 0; j < 4; j++) p.xn.v[xo + i + 256 * j] = v[j];
         }
         for (; i < n; i += 256) p.xn.v[xo + i] = p.r.v[xo + i] * sc * p.w.v[wo + i];
+        if (uint64_t(p.xq) != 0) {
+            memoryBarrierBuffer();
+            barrier();
+            quant_x(p.xn, xo, n, F32(0ul), 0.0, F32(0ul), p.xq, xo / 4u,
+                    F32(uint64_t(p.xq) + uint64_t(gl_NumWorkGroups.x) * hc * n), xo / 32u, F32(0ul), 0);
+        }
         barrier();
     }
     if (p.clear != 0u) {

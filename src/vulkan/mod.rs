@@ -1900,8 +1900,10 @@ impl Backend for Vk {
         self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
     }
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
-        self.run("rms_norm_streams", &[], [nt * hc, 1, 1], &[&x, &w, &out, &(n as u32), &(hc as u32), &eps])?;
-        if xq != 0 { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
+        let fuse = xq != 0 && n % 32 == 0 && hc > 0;
+        let q = if fuse { xq } else { 0 };
+        self.run("rms_norm_streams", &[], [nt * hc, 1, 1], &[&x, &w, &out, &q, &(n as u32), &(hc as u32), &eps])?;
+        if xq != 0 && !fuse { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
         Ok(())
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
@@ -2342,10 +2344,13 @@ impl Backend for Vk {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
             return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
         }
-        self.run("hc_write_norm", &[], [nt, 1, 1], &[&r, &out, &inj, &w, &xn, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
-        if xq != 0 { self.quant_xq(xn, hc * n, hc * n, nt, xq)?; }
+        let fuse = xq != 0 && n % 32 == 0;
+        let q = if fuse { xq } else { 0 };
+        self.run("hc_write_norm", &[], [nt, 1, 1], &[&r, &out, &inj, &w, &xn, &q, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
+        if xq != 0 && !fuse { self.quant_xq(xn, hc * n, hc * n, nt, xq)?; }
         Ok(())
     }
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
     #[cfg(feature = "cvec")]
     fn cvec_apply(&self, r: u64, dir: u64, s: u64, on: u64, mode: i32, layer: i32, n: usize, hc: usize, nt: usize, on_stride: i32) -> anyhow::Result<()> {
         self.run("cvec_apply", &[], [hc, nt, 1], &[&r, &dir, &s, &on, &(mode as u32), &(layer as u32), &(n as u32), &(hc as u32), &(on_stride as u32)])

@@ -2,7 +2,8 @@
 layout(local_size_x = 256) in;
 #include "common.glsl"
 // Workgroup r = token t * hc + stream c: out[r] = rmsnorm(x[r]) * w[c], with the bits of rms_norm on each stream.
-layout(push_constant) uniform P { F32 x; F32 w; F32 o; uint n; uint hc; float eps; } p;
+// With xq not null, the stream row is also quantized into the quant_xq layout of nt rows of hc * n.
+layout(push_constant) uniform P { F32 x; F32 w; F32 o; U32 xq; uint n; uint hc; float eps; } p;
 void main() {
     uint r = gl_WorkGroupID.x, c = r % p.hc, o = r * p.n, wo = c * p.n;
     float s = 0.0;
@@ -19,4 +20,11 @@ void main() {
         [[unroll]] for (uint j = 0; j < 4; j++) p.o.v[o + i + 256 * j] = v[j];
     }
     for (; i < p.n; i += 256) p.o.v[o + i] = p.x.v[o + i] * sc * p.w.v[wo + i];
+    if (uint64_t(p.xq) != 0) {
+        memoryBarrierBuffer();
+        barrier();
+        uint t = r / p.hc, c = r % p.hc, d = t * p.hc * p.n + c * p.n;
+        quant_x(p.o, o, p.n, F32(0ul), 0.0, F32(0ul), p.xq, d / 4u,
+                F32(uint64_t(p.xq) + uint64_t(gl_NumWorkGroups.x / p.hc) * p.hc * p.n), d / 32u, F32(0ul), 0);
+    }
 }
