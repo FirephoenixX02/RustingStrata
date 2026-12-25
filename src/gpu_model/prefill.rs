@@ -1076,7 +1076,7 @@ impl GpuModel<'_> {
                         g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?;
                         g.gemm_dense(alpha, t, h, ne, eg, nv, SAME_X | bf)
                     })?;
-                    g.ssm_gates(eb, eg, dt_bias.ptr, a.ptr, t * nv, nv)?;
+                    if rows.is_some() { g.ssm_gates(eb, eg, dt_bias.ptr, a.ptr, t * nv, nv)?; }
                     probe(&mut tr, "qkv", &pf.slab, at(l.a), channels, t)?;
                     probe(&mut tr, "conv", &pf.slab, at(l.c), channels, t)?;
                     probe(&mut tr, "beta", &pf.slab, eb, nv, t)?;
@@ -1089,7 +1089,8 @@ impl GpuModel<'_> {
                                 g.deltanet_rows(at(l.c) + (4 * r0 * channels) as u64, tab(r0), &st, eb + (4 * r0 * nv) as u64, eg + (4 * r0 * nv) as u64,
                                                 at(l.d) + (4 * r0 * c.ssm_d_inner) as u64, nk, nv, c.k_interleave, dk, dv, scale, channels)?;
                             },
-                            None => g.deltanet(at(l.c), s[self.cur].addr(), eb, eg, 0, 0, at(l.d), nk, nv, c.k_interleave, dk, dv, scale, t, channels, 0, 0)?,
+                            // The DeltaNet kernel applies the gates itself (dtb/a), as its decode path does, saving ssm_gates.
+                            None => g.deltanet(at(l.c), s[self.cur].addr(), eb, eg, dt_bias.ptr, a.ptr, at(l.d), nk, nv, c.k_interleave, dk, dv, scale, t, channels, 0, 0)?,
                         }
                         Ok(())
                     };
