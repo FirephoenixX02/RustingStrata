@@ -60,6 +60,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
     ("hc_write_norm", include_bytes!("spv/hc_write_norm.spv")),
     ("hc_mix_q", include_bytes!("spv/hc_mix_q.spv")),
+    ("hc_up_mix_q8_0", include_bytes!("spv/hc_up_mix_q8_0.spv")),
     ("rms_norm_streams", include_bytes!("spv/rms_norm_streams.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
@@ -129,6 +130,7 @@ const SPV: &[(&str, &[u8])] = &[
 const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
     ("hc_mix_q", include_bytes!("spv/hc_mix_q_nofp64.spv")),
+    ("hc_up_mix_q8_0", include_bytes!("spv/hc_up_mix_q8_0_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
@@ -2326,6 +2328,14 @@ impl Backend for Vk {
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
+    }
+    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
+        if up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0
+            || hc == 0 || hc > 32 || self.0.llama != 0 { return Ok(false); }
+        let spec = [&self.wspec(up.ty)[..], &[up.cols as u32]].concat();
+        self.run("hc_up_mix_q8_0", &spec, [n / 32, nt, 1],
+            &[&up.ptr, &lo, &xn, &out, &xq, &(up.cols as u32), &(n as u32), &(hc as u32), &(nt as u32), &up.scale])?;
+        Ok(true)
     }
     fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         if (hc & 0x100) != 0 {
