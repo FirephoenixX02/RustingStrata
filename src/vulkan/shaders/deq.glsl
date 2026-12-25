@@ -595,7 +595,45 @@ void qw2(U8 w, uint b, uint sub, out uint lo0, out uint hi0, out uint lo1, out u
         d = ldh(w, p); m = 0.0;
         uint c = ld32(w, p + 2u + 2u * (sub & 7u));
         lo0 = vsub4(spread2(c & 0xFFu), 0x01010101u); hi0 = vsub4(spread2((c >> 8) & 0xFFu), 0x01010101u);
-        lo1 = vsub4(spread2((c >> 16) & 0xFFu), 0x01010101u); hi1 = vsub4(spread2((c >> 24) & 0xFFu), 0x01010101u);
+        lo1 = vsub4(spread2((c >> 16) & 0xFFu), 0x01010101u); hi1 = vsub4(spread2(c >> 24), 0x01010101u);
+        return;
+    }
+    if (T == 18) {  // IQ3_XXS: same ib, aux word, scale and sign; 4 contiguous qs bytes
+        uint ib = sub >> 2u, l = sub & 3u, kk = ld32(w, b + 2u + 8u * ib + 2u * l), aux = ld32(w, b + 66u + 4u * ib);
+        d = ldh(w, b) * (0.5 + float(aux >> 28)) * 0.5; m = 0.0;
+        uint q0 = kk & 0xFFFFu, q1 = kk >> 16;
+        uint s0 = ksign((aux >> (7u * l)) & 127u), s1 = ksign((aux >> (7u * (l + 1u))) & 127u);
+        lo0 = apply_signs(IQ3XXS_GRID[q0 & 255u], s0 & 15u); hi0 = apply_signs(IQ3XXS_GRID[q0 >> 8], s0 >> 4u);
+        lo1 = apply_signs(IQ3XXS_GRID[q1 & 255u], s1 & 15u); hi1 = apply_signs(IQ3XXS_GRID[q1 >> 8], s1 >> 4u);
+        return;
+    }
+    if (T == 19) {  // IQ1_S: same ib, qh, scale and sign; 2 contiguous grid indices
+        uint ib = sub >> 2u, l = sub & 3u, qh = ld16(w, b + 34u + 2u * ib);
+        uint idx0 = u8_(w, b + 2u + 4u * ib + l) | ((qh >> (3u * l)) & 7u) << 8u;
+        uint idx1 = u8_(w, b + 3u + 4u * ib + l) | ((qh >> (3u * (l + 1u))) & 7u) << 8u;
+        d = ldh(w, b) * float(2 * ((qh >> 12u) & 7u) + 1u) * 0.125; m = 0.0;
+        uint64_t g0 = iq1s_grid[idx0], g1 = iq1s_grid[idx1];
+        int e0 = (qh & 0x8000u) != 0u ? -1 : 1;
+        lo0 = pack4(8 * sb(uint(g0)) + e0, 8 * sb(uint(g0 >> 8u)) + e0, 8 * sb(uint(g0 >> 16u)) + e0, 8 * sb(uint(g0 >> 24u)) + e0);
+        hi0 = pack4(8 * sb(uint(g0 >> 32u)) + e0, 8 * sb(uint(g0 >> 40u)) + e0, 8 * sb(uint(g0 >> 48u)) + e0, 8 * sb(uint(g0 >> 56u)) + e0);
+        lo1 = pack4(8 * sb(uint(g1)) + e0, 8 * sb(uint(g1 >> 8u)) + e0, 8 * sb(uint(g1 >> 16u)) + e0, 8 * sb(uint(g1 >> 24u)) + e0);
+        hi1 = pack4(8 * sb(uint(g1 >> 32u)) + e0, 8 * sb(uint(g1 >> 40u)) + e0, 8 * sb(uint(g1 >> 48u)) + e0, 8 * sb(uint(g1 >> 56u)) + e0);
+        return;
+    }
+    if (T == 29) {  // IQ1_M: same ib, scale and sign; 2 contiguous grid indices and one qh byte
+        uint ib = sub >> 2u, l = sub & 3u;
+        uint s0 = ld16(w, b + 48u), s1 = ld16(w, b + 50u), s2 = ld16(w, b + 52u), s3 = ld16(w, b + 54u);
+        float d0 = h2f((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u));
+        uint sc = ld16(w, b + 48u + 2u * (ib >> 1u)), hb = u8_(w, b + 32u + 2u * ib + (l >> 1u));
+        uint q0 = hb & 15u, q1 = hb >> 4u;
+        uint idx0 = u8_(w, b + 4u * ib + l) | (q0 & 7u) << 8u, idx1 = u8_(w, b + 4u * ib + l + 1u) | (q1 & 7u) << 8u;
+        d = d0 * float(2 * ((sc >> (6u * (ib & 1u) + 3u * (l >> 1u))) & 7u) + 1u) * 0.125; m = 0.0;
+        uint64_t g0 = iq1s_grid[idx0], g1 = iq1s_grid[idx1];
+        int e0 = (q0 & 8u) != 0u ? -1 : 1, e1v = (q1 & 8u) != 0u ? -1 : 1;
+        lo0 = pack4(8 * sb(uint(g0)) + e0, 8 * sb(uint(g0 >> 8u)) + e0, 8 * sb(uint(g0 >> 16u)) + e0, 8 * sb(uint(g0 >> 24u)) + e0);
+        hi0 = pack4(8 * sb(uint(g0 >> 32u)) + e0, 8 * sb(uint(g0 >> 40u)) + e0, 8 * sb(uint(g0 >> 48u)) + e0, 8 * sb(uint(g0 >> 56u)) + e0);
+        lo1 = pack4(8 * sb(uint(g1)) + e1v, 8 * sb(uint(g1 >> 8u)) + e1v, 8 * sb(uint(g1 >> 16u)) + e1v, 8 * sb(uint(g1 >> 24u)) + e1v);
+        hi1 = pack4(8 * sb(uint(g1 >> 32u)) + e1v, 8 * sb(uint(g1 >> 40u)) + e1v, 8 * sb(uint(g1 >> 48u)) + e1v, 8 * sb(uint(g1 >> 56u)) + e1v);
         return;
     }
     qw(w, b, sub, lo0, hi0, d, m);
