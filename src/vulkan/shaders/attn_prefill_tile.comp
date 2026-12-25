@@ -57,20 +57,33 @@ void main() {
         barrier();
         // All threads load the tile (inactive tasks too, they still reach the barrier). Rows past the last key are
         // zeroed; no task reads them, since every task masks k > last_q below.
-        for (uint i = tid; i < 8192; i += 1024) {
-            uint r = i / HD, c = i % HD, k = k0 + r;
-            bool ok = k <= last_max;
-            uint off = ok ? k * kvd + kvo + c : 0;
-            sk[i] = ok ? float16_t(ldkv_k(p.kc, off, HD)) : float16_t(0.0);
-            sv[i] = ok ? float16_t(ldkv_v(p.vc, off, HD)) : float16_t(0.0);
+        if (KV_MODE == 0u && VKV_MODE == 0u) {
+            for (uint i = tid; i < 8192; i += 1024) {
+                uint r = i / HD, c = i % HD, k = k0 + r;
+                bool ok = k <= last_max;
+                uint off = ok ? k * kvd + kvo + c : 0;
+                sk[i] = ok ? uint16BitsToHalf(p.kc.v[off]) : float16_t(0.0);
+                sv[i] = ok ? uint16BitsToHalf(p.vc.v[off]) : float16_t(0.0);
+            }
+        } else {
+            for (uint i = tid; i < 8192; i += 1024) {
+                uint r = i / HD, c = i % HD, k = k0 + r;
+                bool ok = k <= last_max;
+                uint off = ok ? k * kvd + kvo + c : 0;
+                sk[i] = ok ? float16_t(ldkv_k(p.kc, off, HD)) : float16_t(0.0);
+                sv[i] = ok ? float16_t(ldkv_v(p.vc, off, HD)) : float16_t(0.0);
+            }
         }
         barrier();
         // BK divides 128 and k0 is BK-aligned, so one mask word covers this tile for the task.
         uint mword = live && hm ? p.qm.v[mrow + (k0 >> 7u)] : ~0u;
         bool masked = hm && mword != ~0u;
+        bool allvis = (!hm || mword == ~0u) && p.win <= 0 && k0 + BK - 1u <= last_q;
         if (live && mword != 0u) for (uint r = 0; r < BK; r++) {
-            uint k = k0 + r;
-            if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (masked && ((mword >> ((k >> 2) & 31u)) & 1u) == 0u)) continue;
+            if (!allvis) {
+                uint k = k0 + r;
+                if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (masked && ((mword >> ((k >> 2) & 31u)) & 1u) == 0u)) continue;
+            }
             float s = 0.0;
             [[unroll]] for (uint j = 0; j < PER; j++) s += qv[j] * float(sk[r * HD + tq_idx(j, lane, KV_MODE)]);
             s = W64 ? warp_sum(s) : subgroupAdd(s);
