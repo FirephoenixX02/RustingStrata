@@ -9,9 +9,12 @@ layout(local_size_x = 1024) in;
 layout(constant_id = 1) const uint HD = 128;  // 64, 128 or 256 (host spec constant)
 const uint PER = HD / 32;                     // dimensions per lane
 const uint BK = 8192 / HD;                    // keys per tile: 32, 64 or 128; 32 KB of f16 K plus V
+const uint WPL = PER / 2;                     // half2 words per lane
+const uint WROW = 32u * WPL;                  // words per key row (HD / 2)
 layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
-// K and V rows of the current key tile, all f16 (also with KV_Q8: ldkv rounds to f16, so this is exact).
-shared float16_t sk[8192], sv[8192];
+// K and V rows of the current key tile as half2 words, stored [key][word j/2][lane] so the per-key dot reads
+// WPL conflict-free 32-bit shared words instead of PER scalar f16 loads. Values stay in tq_idx(j, lane, mode) order.
+shared uint skw[4096], svw[4096];
 uint tq_idx(uint j, uint lane, uint mode) {
     if (mode >= 4u && mode < 7) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u);
     return lane + 32u * j;
@@ -57,22 +60,28 @@ void main() {
         barrier();
         // All threads load the tile (inactive tasks too, they still reach the barrier). Rows past the last key are
         // zeroed; no task reads them, since every task masks k > last_q below.
-        if (KV_MODE == 0u && VKV_MODE == 0u) {
-            for (uint i = tid; i < 8192; i += 1024) {
-                uint r = i / HD, c = i % HD, k = k0 + r;
-                bool ok = k <= last_max;
-                uint off = ok ? k * kvd + kvo + c : 0;
-                sk[i] = ok ? uint16BitsToHalf(p.kc.v[off]) : float16_t(0.0);
-                sv[i] = ok ? uint16BitsToHalf(p.vc.v[off]) : float16_t(0.0);
+        for (uint wi = tid; wi < 4096; wi += 1024) {
+            uint r = wi / WROW, q = wi % WROW, w = q >> 5u, ln = q & 31u, k = k0 + r;
+            bool ok = k <= last_max;
+            uint ck0 = tq_idx(2u * w, ln, KV_MODE), ck1 = tq_idx(2u * w + 1u, ln, KV_MODE);
+            uint cv0 = tq_idx(2u * w, ln, VKV_MODE), cv1 = tq_idx(2u * w + 1u, ln, VKV_MODE);
+            uint klo, khi, vlo, vhi;
+            if (KV_MODE == 0u) {
+                uint o0 = k * kvd + kvo + ck0, o1 = k * kvd + kvo + ck1;
+                klo = ok ? uint(p.kc.v[o0]) : 0u; khi = ok ? uint(p.kc.v[o1]) : 0u;
+            } else {
+                uint o0 = k * kvd + kvo + ck0, o1 = k * kvd + kvo + ck1;
+                klo = ok ? f2h(ldkv_k(p.kc, o0, HD)) : 0u; khi = ok ? f2h(ldkv_k(p.kc, o1, HD)) : 0u;
             }
-        } else {
-            for (uint i = tid; i < 8192; i += 1024) {
-                uint r = i / HD, c = i % HD, k = k0 + r;
-                bool ok = k <= last_max;
-                uint off = ok ? k * kvd + kvo + c : 0;
-                sk[i] = ok ? float16_t(ldkv_k(p.kc, off, HD)) : float16_t(0.0);
-                sv[i] = ok ? float16_t(ldkv_v(p.vc, off, HD)) : float16_t(0.0);
+            if (VKV_MODE == 0u) {
+                uint o0 = k * kvd + kvo + cv0, o1 = k * kvd + kvo + cv1;
+                vlo = ok ? uint(p.vc.v[o0]) : 0u; vhi = ok ? uint(p.vc.v[o1]) : 0u;
+            } else {
+                uint o0 = k * kvd + kvo + cv0, o1 = k * kvd + kvo + cv1;
+                vlo = ok ? f2h(ldkv_v(p.vc, o0, HD)) : 0u; vhi = ok ? f2h(ldkv_v(p.vc, o1, HD)) : 0u;
             }
+            skw[wi] = klo | (khi << 16);
+            svw[wi] = vlo | (vhi << 16);
         }
         barrier();
         // BK divides 128 and k0 is BK-aligned, so one mask word covers this tile for the task.
@@ -84,8 +93,13 @@ void main() {
                 uint k = k0 + r;
                 if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (masked && ((mword >> ((k >> 2) & 31u)) & 1u) == 0u)) continue;
             }
+            uint wb = r * WROW + lane;
             float s = 0.0;
-            [[unroll]] for (uint j = 0; j < PER; j++) s += qv[j] * float(sk[r * HD + tq_idx(j, lane, KV_MODE)]);
+            [[unroll]] for (uint w = 0; w < WPL; w++) {
+                vec2 kv = unpackHalf2x16(skw[wb + 32u * w]);
+                s += qv[2u * w] * kv.x;
+                s += qv[2u * w + 1u] * kv.y;
+            }
             s = W64 ? warp_sum(s) : subgroupAdd(s);
             float c, e;
             if (first) { c = 0.0; e = 1.0; m = s; }
@@ -93,7 +107,11 @@ void main() {
             else { c = 1.0; e = expf_(s - m); }
             l = first ? e : fma(l, c, e);
             first = false;
-            [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, float(sv[r * HD + tq_idx(j, lane, VKV_MODE)]), acc[j] * c);
+            [[unroll]] for (uint w = 0; w < WPL; w++) {
+                vec2 vv = unpackHalf2x16(svw[wb + 32u * w]);
+                acc[2u * w] = fma(e, vv.x, acc[2u * w] * c);
+                acc[2u * w + 1u] = fma(e, vv.y, acc[2u * w + 1u] * c);
+            }
         }
     }
     if (!live) return;
