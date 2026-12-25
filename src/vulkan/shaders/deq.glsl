@@ -605,6 +605,9 @@ void qw2(U8 w, uint b, uint sub, out uint lo0, out uint hi0, out uint lo1, out u
 
 // Shuffle within a logical 32-lane warp (works on both wave32 and wave64).
 uint shfl32(uint v, uint src) { return subgroupShuffle(v, W64 ? ((gl_SubgroupInvocationID & ~31u) | src) : src); }
+// Bytes of the coalesced word stream held by each lane (w32 of a block, shifted to byte 0).
+uint byte_at(uint w32, uint o) { return (shfl32(w32, o >> 2) >> ((o & 3u) * 8u)) & 255u; }
+uint u16_at(uint w32, uint o) { return (shfl32(w32, o >> 2) >> ((o & 2u) * 8u)) & 0xFFFFu; }
 
 // Warp-cooperative super-block dequantization for GEMV (all 32 lanes of the logical warp pass the same w and b, with sub = LANE).
 // `full` is true for whole 256-element super-blocks; partial tail super-blocks keep the scalar per-lane path.
@@ -731,6 +734,69 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         }
         m = 0.0;
         iq4_nibbles(q, sh, lo, hi);
+        return;
+    }
+    if (full && T == 42) {  // Q2_0 (72 bytes = 18/19 uint32 words from 4-aligned base)
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        uint align_sh = uint(addr & 2ul) * 8u;
+        uint raw = sub < 18u ? U32(base4).v[sub] : (sub == 18u && align_sh != 0u ? uint(U16(base4 + 72ul).v[0]) : 0u);
+        uint next_raw = shfl32(raw, min(sub + 1u, 18u));
+        uint w32 = align_sh == 0u ? raw : ((raw >> 16u) | (next_raw << 16u));
+        uint ib = sub >> 3, l = sub & 7u, bo = 18u * ib;
+        d = h2f(u16_at(w32, bo));
+        uint c16 = u16_at(w32, bo + 2u + 2u * l);
+        lo = vsub4(spread2(c16 & 0xFFu), 0x01010101u);
+        hi = vsub4(spread2((c16 >> 8) & 0xFFu), 0x01010101u);
+        return;
+    }
+    if (full && T == 17) {  // IQ2_XS (74 bytes = 19 uint32 words from 4-aligned base)
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        uint align_sh = uint(addr & 2ul) * 8u;
+        uint raw = sub < 18u ? U32(base4).v[sub]
+            : (sub == 18u ? (align_sh == 0u ? uint(U16(base4 + 72ul).v[0]) : U32(base4).v[18]) : 0u);
+        uint next_raw = shfl32(raw, min(sub + 1u, 18u));
+        uint w32 = align_sh == 0u ? raw : ((raw >> 16u) | (next_raw << 16u));
+        uint ib = sub >> 2, l = sub & 3u;
+        uint k = u16_at(w32, 2u + 2u * sub), sc = byte_at(w32, 66u + ib);
+        d = h2f(shfl32(w32, 0u) & 0xFFFFu) * (0.5 + float(l < 2u ? sc & 15u : sc >> 4u)) * 0.25;
+        uint64_t g = iq2xs_grid[k & 511u];
+        uint sg = ksign(k >> 9u);
+        lo = apply_signs(uint(g), sg & 15u); hi = apply_signs(uint(g >> 32), sg >> 4u);
+        return;
+    }
+    if (full && T == 22) {  // IQ2_S (82 bytes = 21 uint32 words from 4-aligned base)
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        uint align_sh = uint(addr & 2ul) * 8u;
+        uint raw = sub < 20u ? U32(base4).v[sub]
+            : (sub == 20u ? (align_sh == 0u ? uint(U16(base4 + 80ul).v[0]) : U32(base4).v[20]) : 0u);
+        uint next_raw = shfl32(raw, min(sub + 1u, 20u));
+        uint w32 = align_sh == 0u ? raw : ((raw >> 16u) | (next_raw << 16u));
+        uint ib = sub >> 2, l = sub & 3u;
+        uint c = byte_at(w32, 2u + sub), sg = byte_at(w32, 34u + sub);
+        uint hb = byte_at(w32, 66u + ib), sc = byte_at(w32, 74u + ib);
+        uint idx = c | ((hb << (8u - 2u * l)) & 0x300u);
+        uint64_t g = IQ2S_GRID[idx];
+        d = h2f(shfl32(w32, 0u) & 0xFFFFu) * (0.5 + float(l < 2u ? sc & 15u : sc >> 4u)) * 0.25;
+        lo = apply_signs(uint(g), sg & 15u); hi = apply_signs(uint(g >> 32), sg >> 4u);
+        return;
+    }
+    if (full && T == 21) {  // IQ3_S (110 bytes = 28 uint32 words from 4-aligned base)
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        uint align_sh = uint(addr & 2ul) * 8u;
+        uint raw = sub < 27u ? U32(base4).v[sub]
+            : (sub == 27u ? (align_sh == 0u ? uint(U16(base4 + 108ul).v[0]) : U32(base4).v[27]) : 0u);
+        uint next_raw = shfl32(raw, min(sub + 1u, 27u));
+        uint w32 = align_sh == 0u ? raw : ((raw >> 16u) | (next_raw << 16u));
+        uint ib = sub >> 2, l = sub & 3u;
+        uint qq = u16_at(w32, 2u + 2u * sub), hb = byte_at(w32, 66u + ib), sg = byte_at(w32, 74u + sub);
+        uint sc = (byte_at(w32, 106u + (ib >> 1)) >> (4u * (ib & 1u))) & 15u;
+        d = h2f(shfl32(w32, 0u) & 0xFFFFu) * float(1 + 2 * int(sc));
+        uint i0 = (qq & 255u) | ((hb << (8u - 2u * l)) & 256u), i1 = (qq >> 8) | ((hb << (7u - 2u * l)) & 256u);
+        lo = apply_signs(IQ3S_GRID[i0], sg & 15u); hi = apply_signs(IQ3S_GRID[i1], sg >> 4u);
         return;
     }
     if (full && T == 19) {  // IQ1_S (50 bytes = 13 uint32 words from 4-aligned base)
