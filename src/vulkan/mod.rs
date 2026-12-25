@@ -1778,6 +1778,21 @@ impl Backend for Vk {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        // Few-row float matrices (router/gate projections) with many positions: the GEMM tile leaves most of the GPU
+        // idle, while gemv_f reuses each weight row for 16 columns. Same f32 products as gemv_f, so it matches the
+        // float GEMV path; SAME_X is irrelevant for float weights.
+        if w.ty.float_x() && w.rows <= 16 && w.cols >= 2048 && n >= 2 && x_stride != 0 && y_stride != 0
+            && (act & !crate::backend::SAME_X) == 0 {
+            let wpb = if w.rows >= 4096 { 8 } else { 1 };
+            for t0 in (0..n).step_by(16) {
+                let cur = (n - t0).min(16);
+                let spec = [&self.wspec(w.ty)[..], &[cur as u32, (32 * wpb) as u32]].concat();
+                self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1],
+                    &[&w.ptr, &(x + (4 * t0 * x_stride) as u64), &(y + (4 * t0 * y_stride) as u64),
+                      &(x_stride as u32), &(y_stride as u32), &(w.cols as u32), &(w.rows as u32), &w.scale])?;
+            }
+            return Ok(());
+        }
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
     fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }

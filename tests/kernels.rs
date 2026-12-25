@@ -2383,6 +2383,30 @@ fn hc_up_mix_q_matches_gemv_then_hc_mix_q() {
     }
 }
 
+/// Few-row F32 dense matrices with many positions use the chunked gemv_f path on Vulkan and match the full f32 dot.
+#[test]
+fn few_row_float_gemm_matches_reference() {
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
+    let gpu: &dyn Backend = &g;
+    for (rows, cols, n) in [(1usize, 2048usize, 33usize), (4, 2560, 17), (16, 4096, 16)] {
+        let w: Vec<f32> = xs(rows * cols + 3)[3..].to_vec();
+        let data: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let t = Tensor { ty: GgmlType::F32, cols, rows, data: &data, scale: 1.0 };
+        let dt = gpu.upload(&t).unwrap();
+        let x = xs(n * cols + 7)[7..].to_vec();
+        let dx = up(gpu, &x);
+        let dy = gpu.zeros::<f32>(n * rows).unwrap();
+        gpu.gemm_dense(&dt, n, dx.addr(), cols, dy.addr(), rows, SAME_X).unwrap();
+        let got = down::<f32>(gpu, &dy);
+        let want: Vec<f32> = (0..n * rows).map(|i| {
+            let (m, r) = (i / rows, i % rows);
+            (0..cols).map(|c| w[r * cols + c] as f64 * x[m * cols + c] as f64).sum::<f64>() as f32
+        }).collect();
+        let e = rel_l2(&got, &want);
+        assert!(e <= 1e-5, "{rows}x{cols} x {n}: rel err {e}");
+    }
+}
+
 /// An F16 weight (InstinctRazor-Qwen3.5-122B has two, `blk.0.attn_gate` and `blk.0.ssm_out`) uploads as F32 and gives
 /// the products of the F16 values through the decode and prefill paths.
 #[test]
