@@ -96,6 +96,46 @@ Qwen4-35B-A3B Uncensored AD-Q4_K_M, Vulkan/RADV on Radeon Pro VII, `bench --gpu`
 The reference row is the older pre-fusion profile/bench snapshot; expert placement and CPU/GPU scheduling still cause some
 run-to-run variance. All optimization commits kept MTP acceptance at 384/384.
 
+### Existing baseline numbers from the repository (for future reference)
+
+These are the benchmark numbers already present before the CPU-optimization round; keep them for comparison.
+
+**GPU / Vulkan profile (Qwen4-35B-A3B Q4_K_M, pp4096, Radeon Pro VII, `STRATA_VK_PROF=1`):**
+
+| Kernel / phase | Pre-attention-tile/deltanet profile | Latest fork profile |
+|---|---:|---:|
+| `attn_prefill_tile` | ~1452 ms | ~1295 ms |
+| `deltanet` | ~1273 ms (earlier run ~790 ms) | ~674 ms |
+| `gemmi_dp` (all shapes) | dominant prefill compute | dominant prefill compute |
+| `rms_norm_streams` | ~154 ms | ~145 ms |
+| `hc_write` / `hc_mix` | ~86 / ~73 ms | ~79 / ~71 ms |
+
+Earlier Qwen4 bench reference before the 2026-12-25 ports: pp512 ~314.7 tok/s, pp4096 ~745.2 tok/s,
+tg128 ~35.3 tok/s. The latest committed Vulkan numbers are the pp512 353.0 / pp4096 837.5 / tg128 66.4/62.7 row above.
+
+**CPU expert microbenchmarks from `docs/DEEPSEEK_L40S.md`** — `ds_cpu_bench`, prefill step of 48 experts × 8 tokens,
+6 threads on the documentation development machine (not the Xeon Gold 6240R; do not mix these with a later Xeon
+measurement):
+
+| Quant | x86-64-v3 kernels | Runtime AVX-512VL copy | Native build |
+|---|---:|---:|---:|
+| Q2_K | 27.7–27.8 ms | 21.6–22.1 ms | 19.0–20.3 ms |
+| IQ1_M | 42.0–42.4 ms | 36.0 ms | 34.9–35.0 ms |
+| IQ2_XXS | 30.2–31.1 ms | 29.1–29.5 ms | 27.3–27.5 ms |
+| Q4_K | 32.9–34.6 ms | 35.2–35.5 ms | 28.5–29.2 ms |
+
+`docs/DEEPSEEK_L40S.md` also notes that the build does not change decode here because decode is memory-bandwidth
+limited; `STRATA_AVX512=1` is opt-in and was not measured on Intel Xeon.
+
+**CPU-only model numbers from `docs/BENCHMARKS.md`** (Inkling 2 Mini reference machine, RTX 3060 host, not the Xeon):
+
+| RustingStrata CPU-only | Prefill 64 / 512 / 2048 tokens | Decode after 64 / 512 / 2048 tokens |
+|---|---:|---:|
+| tok/s | 47.5 / 49.8 / 48.2 | 11.8 / 11.6 / 10.9 |
+
+A fresh Xeon Gold 6240R baseline (kernel throughput per quant type, thread scaling, and CPU-expert decode GB/s)
+will be recorded here before/after the CPU optimization commits.
+
 ## Deferred / Not Ported
 
 ### `qsa_select` parallel radix-select bin search — NOT ported
