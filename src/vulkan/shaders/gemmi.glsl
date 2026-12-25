@@ -179,7 +179,7 @@ void main() {
             // NVIDIA layout: a lane's scales are those of 2 rows per mt and 4 columns per nt, loaded once per h.
             float da[2][2], sa[2][2], db[2][4], mb[2][4];
             if (nv) {
-                [[unroll]] for (uint mt = 0; mt < 2; mt++) if (!sm || mt == 0)
+                [[unroll]] for (uint mt = 0; mt < 2; mt++) if ((!sm || mt == 0) && bm + 16 * mt < cnt)
                     [[unroll]] for (uint e = 0; e < 2; e++) {
                         uint r = bm + 16 * mt + g + 8 * e;
                         da[mt][e] = xd[xb][r][h * KS / 32];
@@ -193,7 +193,7 @@ void main() {
                     }
             }
             [[unroll]] for (uint mt = 0; mt < 2; mt++)
-                [[unroll]] for (uint nt = 0; nt < 2; nt++) if (!sm || mt == 0 && (nt == 0 || SM == 2)) {
+                [[unroll]] for (uint nt = 0; nt < 2; nt++) if ((!sm || mt == 0 && (nt == 0 || SM == 2)) && bm + 16 * mt < cnt) {
 #if COOP
 #if COOP_K == 16
                     IACC c = coopMatMulAdd(a0[mt], b0[nt], IACC(I2F_BIAS));
@@ -211,12 +211,14 @@ void main() {
                     }
                     [[unroll]] for (uint i = 0; i < 8; i++) {
                         c[i] = I2F_BIAS;
-                        [[unroll]] for (uint j = 0; j < KS / 4; j++) c[i] += dotPacked4x8EXT(int(xw[i >> 2][j]), int(ww[i & 3][j]));
+                        if (bm + 16 * mt + 8 * (i >> 2) < cnt)
+                            [[unroll]] for (uint j = 0; j < KS / 4; j++) c[i] += dotPacked4x8EXT(int(xw[i >> 2][j]), int(ww[i & 3][j]));
                     }
 #endif
                     if (nv) {
                         [[unroll]] for (uint i = 0; i < 8; i++)
-                            scale_add(acc[mt][nt][i], c[i], da[mt][i >> 2], db[nt][i & 3], sa[mt][i >> 2], mb[nt][i & 3]);
+                            if (bm + 16 * mt + 8 * (i >> 2) < cnt)
+                                scale_add(acc[mt][nt][i], c[i], da[mt][i >> 2], db[nt][i & 3], sa[mt][i >> 2], mb[nt][i & 3]);
                     }
 #if COOP
                     else {

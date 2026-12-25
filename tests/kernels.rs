@@ -1978,6 +1978,32 @@ fn int8_gemm_dense_matches_reference() {
     }
 }
 
+/// Partial MoE GEMM tiles with small position counts match the dense GEMM bit for bit (the Vulkan int8 kernel
+/// skips row halves past the tile's valid count).
+#[test]
+fn partial_moe_gemm_tiles_match_dense() {
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
+    let gpu: &dyn Backend = &g;
+    for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2K, GgmlType::MXFP4] {
+        if !gpu.int8_gemm(ty) { continue; }
+        let (rows, cols) = (128usize, 256usize);
+        let data = random_tensor(ty, rows, cols, 17 + ty as u32);
+        let b = gpu.alloc(data.len()).unwrap();
+        gpu.htod(&data, &b, 0).unwrap();
+        let dt = GpuTensor::new(ty, rows, cols, b);
+        for cnt in [1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 26] {
+            let dx = up(gpu, &xs(cnt * cols));
+            let tiles = [dt.ptr, (cnt as u64) << 32];
+            let dtl = up(gpu, &tiles);
+            let (dy, dz) = (gpu.zeros::<f32>(cnt * rows).unwrap(), gpu.zeros::<f32>(cnt * rows).unwrap());
+            gpu.gemm(ty, rows, cols, dtl.addr(), 1, dx.addr(), cols, cnt, 0, dy.addr(), rows, 0).unwrap();
+            gpu.gemm_dense(&dt, cnt, dx.addr(), cols, dz.addr(), rows, 0).unwrap();
+            let (got, want) = (down::<f32>(gpu, &dy), down::<f32>(gpu, &dz));
+            assert_eq!(got, want, "{} tile cnt {cnt} differs from dense", ty.name());
+        }
+    }
+}
+
 /// STRATA_Q6K_REPACK=1 (HIP): the dense Q6_K int8 GEMM reads the repacked weights (`gemmi_q6_k_r`/`gemmis_q6_k_r`)
 /// and must give the same bits as `gemmi_q6_k`/`gemmis_q6_k` on the same weights and activations. 130 positions
 /// take the tiled kernel, 20 the small-batch one. Other backends have no repack and are skipped.
