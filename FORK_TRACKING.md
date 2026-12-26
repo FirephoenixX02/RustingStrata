@@ -172,6 +172,37 @@ limited; `STRATA_AVX512=1` is opt-in and was not measured on Intel Xeon.
   decode 1.53 vs 1.99 ms; Qwen4 bench `--threads 24` vs `--threads 48`: pp512 369.7 vs 370.5 tok/s, pp4096 845.2 vs
   843.0 tok/s, tg128 70.7/66.5 vs 66.3/62.2 tok/s. Keep the default physical-core count.
 
+## Next Plan
+
+### 0. Profile and benchmark the newly ported opts first
+
+The last three code commits were validated by correctness tests only because the GPU was busy; measure them before
+starting the next optimization:
+
+- `ff9f9364` — fused prefill/M-RoPE q/k norm+RoPE
+- `47cde518` — grouped MoE prefill 8-row tiles (`Q4_K`/`Q5_K`/`Q6_K`/`Q3_K`/`Q2_K`/`Q8_0`)
+- `6c0d7000` — per-thread tile scratch, row/block prefetch, 64-row prompt-prefill chunks
+
+On the MI50/Qwen4 hybrid bench run: `pp512`, `pp4096`, `tg128` short/long and MTP acceptance, with `STRATA_VK_PROF=1`
+for GPU phases. Capture CPU worker busy vs mailbox wait per layer, plus Xeon `ds_cpu_bench` Q4_K/Q5_K/Q6_K/Q8_0
+before/after. Record the numbers in this file and keep or revise thresholds/tile policies from the measurements.
+
+### 1. GPU/CPU handoff overlap for hybrid decode
+
+Next structural optimization after the measurements:
+
+1. Measure the per-layer split between CPU worker compute, mailbox wait/publish latency, and GPU wait on the combine
+   `DONE` flag. Determine whether hybrid decode is still CPU weight-bandwidth-bound or handoff-bound.
+2. Signal the CPU worker as early as possible after routing, prefetch the next missed experts, and overlap its
+   gate/up work with the resident experts' GPU work; avoid a layer-wide wait before the CPU starts.
+3. Reduce per-layer handoff cost: batch/align mailbox transfers, keep route/activation/result buffers pinned and
+   write-combining friendly, and remove repeated waits or small transfers.
+
+### 2. Fallback if profiling shows handoff is already small
+
+If worker wait/publish time is negligible, switch to the next largest kernel item: the **GPU repacked MoE/MMQ prefill
+path** for resident experts (start with Q4_K/Q8_0 MoE and MMQ decode/prefill planes from item 1 below).
+
 ## Deferred / Not Ported
 
 ### `qsa_select` parallel radix-select bin search — NOT ported
