@@ -11,9 +11,9 @@
 | **Fork repo** | `https://github.com/FirephoenixX02/RustingStrata` (working tree README) |
 | **Upstream** | `https://github.com/RustingStudio/RustingStrata` |
 | **Base / merge-base** | `29d5097c` (`Reuse GPU prompt prefixes and report failed loads, memory errors and disabled drafts`) |
-| **Current local `main`** | `6c0d7000` (code/build tip) + fork-tracking docs |
+| **Current local `main`** | `fa65929d` (code/build tip) + fork-tracking docs |
 | **Published `origin/main`** | `11bacfe0` (first 13 Vulkan optimizations) |
-| **Commits ahead of base** | 19 Vulkan + 4 CPU optimization commits + 1 build commit + 11 docs |
+| **Commits ahead of base** | 20 Vulkan + 4 CPU optimization commits + 1 build commit + 12 docs |
 | **Last update** | 2026-12-26 |
 | **Target GPU** | AMD Radeon Pro VII / MI50 (gfx906, RADV Vega20), Vulkan |
 | **Target CPU** | Intel Xeon Gold 6240R (Cascade Lake-SP, 24C/48T, AVX-512/VNNI, 35.75 MiB L3), see Hardware Targets |
@@ -21,16 +21,16 @@
 
 ## Summary
 
-The 19 Vulkan commits are kernel or dispatch-path optimizations aimed at gfx906 / MI50-class GPUs, which are wave64
+The 20 Vulkan commits are kernel or dispatch-path optimizations aimed at gfx906 / MI50-class GPUs, which are wave64
 and do not have cooperative-matrix support. They cover quantized GEMV/GEMM decode paths, dispatch fusion for Qwen4exp
 hyper-connections and Gated DeltaNet, fewer/cheaper launches, prefill attention tile improvements, and fused norm+RoPE
 with M-RoPE support.
 
-The fork currently has **35 commits ahead of base**: 19 Vulkan optimizations, 4 CPU optimization commits, 1 build
-commit and 11 fork-tracking/doc commits. All Vulkan commits are validated against the relevant kernel/CPU tests, and
-the first 18 plus the recent `ff9f9364`/`47cde518`/`6c0d7000` commits were benchmarked on Qwen4-35B-A3B Q4_K_M with
-MTP draft acceptance remaining **384/384**. The recent CPU changes are within ~1–2% run-to-run noise on Qwen4 because
-this run keeps ~99.4% expert hit rate; see the 2026-12-26 verification table above.
+The fork currently has **37 commits ahead of base**: 20 Vulkan optimizations, 4 CPU optimization commits, 1 build
+commit and 12 fork-tracking/doc commits. All Vulkan commits are validated against the relevant kernel/CPU tests, and
+the first 18 plus the recent `ff9f9364`/`47cde518`/`6c0d7000`/`fa65929d` commits were benchmarked on Qwen4-35B-A3B
+Q4_K_M with MTP draft acceptance remaining **384/384**. The recent CPU changes are within ~1–2% run-to-run noise on
+Qwen4 because this run keeps ~99.4% expert hit rate; see the 2026-12-26 verification table above.
 
 This fork also targets the **Intel Xeon Gold 6240R** host CPU (the GPU expert worker / CPU MoE side), with the first
 CPU optimizations now committed (`272deafc`, `17553146`) and measured on the Xeon.
@@ -93,6 +93,7 @@ worker-path work remain open.
 | 22 | `ff9f9364` | `vulkan: fuse prefill and M-RoPE q/k norm with rope` | Extend `rms_norm` with M-RoPE section metadata (`mpm/mnt/mny/mnz`, push constants still fit in 128 bytes) and expose `rms_norm_rope_mrope` / `rms_norm_rope_mrope_segments` through `Backend`. Use fused norm+rope for Qwen3.5-style q/k prefill (including per-segment image rows) and M-RoPE decode; keep `kv_store` separate where rope and KV positions can differ. Covers the missing M-RoPE norm+rope fusion from donor `eeba2cad3`. | `norm_rope_and_gate_ops_match_cpu` on Vulkan: new `rms_norm_rope_mrope` (including q_gate stride 160) and `rms_norm_rope_mrope_segments` bit-identical to unfused `rms_norm` + `rope_mrope`/`rope_mrope_segments`; `cargo test --lib` 556 passed (5 unrelated pre-existing failures in CUDA kernel-name/serve progress/model fixture tests). Bench verification 2026-12-26 in table above. |
 | 23 | `47cde518` | `cpu: tile grouped MoE prefill experts` | Use the existing 8-row quantized prefill tiles in `MultiExpertScratch` for grouped hybrid CPU-prefill experts instead of only per-row dot8/dot4. Add `rows_x8_at` for non-contiguous token groups (no activation copy) and apply tiles to gate/up and down rows with the existing thresholds (Q4_K/Q8_0 from 2 tokens, Q6_K/Q3_K/Q2_K from 8, Q5_K from 12), keeping small-batch verify specializations and odd-row tails on the existing path. | `cpu_moe` unit tests 28 passed / 1 ignored (including `rows_x8_at` with non-contiguous order and `MultiExpertScratch` Q4_K/Q5_K/Q6_K cases at 12 and 17 tokens per expert); `tests/cpu_moe` 3 passed / 1 ignored; `tests/deepseek_synthetic` 4 passed / 1 ignored. Bench verification 2026-12-26 in table above. |
 | 24 | `6c0d7000` | `cpu: reuse tile scratch and prefetch expert rows` | Keep the 8-row prefill tile in a per-thread scratch buffer instead of allocating per chunk, prefetch the next 8-row group before repacking, prefetch the next weight block in Q4_K/Q5_K/Q6_K row dots for CPU decode, and use 64-row prompt-prefill chunks when a layer request has at least 32 tokens. | `cpu_moe` unit tests 28 passed / 1 ignored (including scratch reuse and 33-token `MultiExpertScratch` prompt case); `tests/cpu_moe` 3 passed / 1 ignored; `tests/deepseek_synthetic` 4 passed / 1 ignored. Bench verification 2026-12-26 in table above. |
+| 25 | `fa65929d` | `vulkan: split visible and masked prefill attention loops` | Hoist `allvis` out of the per-key loop in `attn_prefill_tile`: fully visible tiles run a branch-free key loop, masked/partial tiles keep the original guarded loop; arithmetic and key order unchanged. | All `attn_prefill` Vulkan kernel tests passed (64/128/256 head dims, QSA mask/tile skip, sink/window, q8 repeatability); two Qwen4 bench runs: pp512 356.3–357.2, pp4096 843.8–843.9 tok/s, tg128 70.4–70.6 / 65.8–66.5 tok/s, MTP 384/384. |
 
 ## Current Benchmark Snapshot
 
@@ -123,16 +124,24 @@ sequence with one build per commit:
 | `47cde518` (CPU grouped MoE prefill tiles) | 346.9 | 813.6 | 67.2 / 61.4 | 384/384 |
 | `6c0d7000` (CPU scratch/prefetch/64-row chunks), sweep | 348.3 | 816.6 | 67.2 / 62.2 | 384/384 |
 | `6c0d7000`, two additional repeat runs | 350.6–355.0 | 828.9–830.4 | 67.2–67.4 / 63.4–63.7 | 384/384 |
+| `fa65929d` (split visible/masked prefill attention loops), two runs | 356.3–357.2 | 843.8–843.9 | 70.4–70.6 / 65.8–66.5 | 384/384 |
 
 - Run-to-run variance is about 1–2%; the norm+RoPE fusion is neutral-to-slightly-positive (pp4096 827.9 -> 831.0,
   tg long 63.4 -> 63.9), while the CPU tile/scratch changes are within the noise band on Qwen4 because only ~0.6% of
   expert hits miss VRAM in this run (`STRATA_Q4K_X8=0` control also measured 345.6 / 813.6 / 66.7 / 62.4). Keep the CPU
   changes but do not claim an end-to-end Qwen4 win from them; they need a CPU-heavy/less-resident expert split or the
   Xeon microbenchmark to show their benefit.
-- `STRATA_VK_PROF=1` on the current tree (`--reps 1`) shows `_barrier_gap` 1367.56 ms / 23.5% (21005 calls) as the
-  single largest item, ahead of `gemmi_dp g4096` 660.68 ms / 11.4%, `attn_prefill_tile g2048` 655.22 ms / 11.3%,
-  `gemmi_dp g128` 566.43 ms / 9.7%, `deltanet g128` 429.39 ms / 7.4%, and `gemmi_dp g1024` 315.50 ms / 5.4%. This
-  supports doing the GPU/CPU handoff-overlap step next.
+- `fa65929d` measured 843.8–843.9 tok/s pp4096 in two consecutive runs (preceding same-machine runs 827.8–830.4);
+  run-to-run GPU state still affects decode, so treat the attention split as a small positive prefill change. An
+  attempted `gemmi_dp` shared-load hoist (keep each `nt` weight tile across both `mt` halves) measured pp4096
+  827.8 -> ~808.5 in A/B and was reverted (likely wave64 register/scheduling pressure).
+- `STRATA_VK_PROF=1` (`--reps 1`) shows `_barrier_gap` 1367.56 ms / 23.5% (21005 timestamp gaps; likely inflated by
+  per-dispatch timestamp queries) above `gemmi_dp g4096` 660.68 ms / 11.4%, `attn_prefill_tile g2048` 655.22 ms /
+  11.3%, `gemmi_dp g128` 566.43 ms / 9.7%, `deltanet g128` 429.39 ms / 7.4%, and `gemmi_dp g1024` 315.50 ms / 5.4%.
+- `STRATA_VERBOSE=1` on Qwen4 (`--reps 1`): `worker busy 230.8 µs/token, worker stalls 0`, mailbox traffic
+  84 GPU writes / 5248 host routing reads (fast path off, 4866/10496 experts resident). With ~99.5% hit rate the CPU
+  worker is only ~0.2 ms of a ~15 ms token, so handoff overlap is not the bottleneck on this workload; the fallback
+  GPU prefill work is next.
 - Xeon `ds_cpu_bench Q4_K,Q5_K,Q6_K,Q8_0 24 8` at `6c0d7000` (clocks still varying): prefill 48x8 Q4_K 24.4 ms,
   Q5_K 31.4 ms, Q6_K 28.6 ms, Q8_0 27.4 ms; decode fused Q4_K 1.63 ms (52.1 GB/s), Q5_K 1.67 ms (62.2 GB/s),
   Q6_K 1.76 ms (70.5 GB/s), Q8_0 2.02 ms (79.4 GB/s). Treat as orientation numbers, not a tight comparison with the
@@ -204,28 +213,25 @@ limited; `STRATA_AVX512=1` is opt-in and was not measured on Intel Xeon.
 
 ### 0. Profile and benchmark the newly ported opts first — done 2026-12-26
 
-Measured `ff9f9364`, `47cde518` and `6c0d7000` against `c2b4752f` on Qwen4/Q4_K_M/Vulkan with `bench --gpu`,
-`STRATA_VK_PROF=1`, and Xeon `ds_cpu_bench Q4_K,Q5_K,Q6_K,Q8_0 24 8`. Results are in the 2026-12-26 verification
-table above: norm+RoPE fusion is neutral-to-slightly-positive, while the CPU changes are within run-to-run noise on
-this high-hit-rate Qwen4 run. The profile's largest item is `_barrier_gap` at 23.5%, so proceed with the handoff-overlap
-step below; keep the CPU changes for lower-hit-rate/CPU-heavy runs and revisit thresholds only if a CPU-bound workload
-shows a loss.
+Measured `ff9f9364`, `47cde518`, `6c0d7000` and `fa65929d` against `c2b4752f` on Qwen4/Q4_K_M/Vulkan with
+`bench --gpu`, `STRATA_VK_PROF=1`, `STRATA_VERBOSE=1`, and Xeon `ds_cpu_bench Q4_K,Q5_K,Q6_K,Q8_0 24 8`. Results are
+in the 2026-12-26 verification table above: norm+RoPE fusion is neutral-to-slightly-positive, the CPU changes are
+within run-to-run noise on this high-hit-rate Qwen4 run, and the prefill attention loop split measured a small positive
+prefill change. Keep the CPU changes for lower-hit-rate/CPU-heavy runs and revisit thresholds only if a CPU-bound
+workload shows a loss.
 
-### 1. GPU/CPU handoff overlap for hybrid decode
+### 1. GPU/CPU handoff overlap for hybrid decode — measured, not the bottleneck on high-hit Qwen4
 
-Next structural optimization after the measurements:
+`STRATA_VERBOSE=1` shows `worker busy 230.8 µs/token, worker stalls 0` with ~99.5% expert hit rate (4866/10496
+experts resident): the CPU worker is only ~0.2 ms of a ~15 ms token. `_barrier_gap` in the timestamp profile is
+likely inflated by the per-dispatch timestamp queries themselves. Revisit handoff overlap only on a low-hit-rate or
+CPU-heavy split where worker busy/wait is a material fraction of token time; the steps remain: signal the CPU worker
+earlier, prefetch next missed experts, overlap gate/up with resident GPU work, and batch/align mailbox transfers.
 
-1. Measure the per-layer split between CPU worker compute, mailbox wait/publish latency, and GPU wait on the combine
-   `DONE` flag. Determine whether hybrid decode is still CPU weight-bandwidth-bound or handoff-bound.
-2. Signal the CPU worker as early as possible after routing, prefetch the next missed experts, and overlap its
-   gate/up work with the resident experts' GPU work; avoid a layer-wide wait before the CPU starts.
-3. Reduce per-layer handoff cost: batch/align mailbox transfers, keep route/activation/result buffers pinned and
-   write-combining friendly, and remove repeated waits or small transfers.
+### 2. Next: GPU prefill work for resident experts
 
-### 2. Fallback if profiling shows handoff is already small
-
-If worker wait/publish time is negligible, switch to the next largest kernel item: the **GPU repacked MoE/MMQ prefill
-path** for resident experts (start with Q4_K/Q8_0 MoE and MMQ decode/prefill planes from item 1 below).
+Since handoff is small on the current Qwen4 split, take the next largest kernel item: the **GPU repacked MoE/MMQ
+prefill path** for resident experts (start with Q4_K/Q8_0 MoE and MMQ decode/prefill planes from item 1 below).
 
 ## Deferred / Not Ported
 
