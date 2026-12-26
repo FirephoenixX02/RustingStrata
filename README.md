@@ -1,15 +1,22 @@
-# RustingStrata
+# RustingStrata — MI50 fork
 
-[![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
+An **AMD Instinct MI50 / Radeon Pro VII (gfx906, Vega 20) optimized fork** of
+[RustingStrata](https://github.com/RustingStudio/RustingStrata). This fork keeps the upstream pure-Rust inference engine,
+model support, chat page and OpenAI-compatible server, and adds Vulkan optimizations aimed at MI50-class GPUs.
 
-RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
-that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
-step and no ggml, and it has a chat page and an OpenAI-compatible server.
+- Fork: https://github.com/FirephoenixX02/RustingStrata
+- Upstream: https://github.com/RustingStudio/RustingStrata
+- Based on upstream RustingStrata 1.8.9.
+- Tested on an AMD Instinct MI50 32 GB (reported as Radeon Pro VII) with Vulkan/RADV, Mesa 26.2.8.
 
-Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
-[Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
-[Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb), [MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b),
-[Recursive Flint](docs/MODELS.md#recursive-flint), [Gemma 4](docs/MODELS.md#gemma-4-26b-a4b-ud-q4_k_xl-17-gb),
+RustingStrata runs GGUF models without ggml or a C++ build step. MoE experts that do not fit in VRAM run on the CPU
+alongside the GPU work. Upstream supports CUDA, Vulkan and HIP; on the MI50 this fork targets the Vulkan backend.
+
+Supported models are inherited from upstream: [Qwen3](docs/MODELS.md#qwen-models),
+[Qwen3-Next](docs/MODELS.md#qwen-models), [Qwen3.5/3.6](docs/MODELS.md#qwen-models),
+[Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models), [Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb),
+[MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b), [Recursive Flint](docs/MODELS.md#recursive-flint),
+[Gemma 4](docs/MODELS.md#gemma-4-26b-a4b-ud-q4_k_xl-17-gb),
 [DeepSeek-V4.1-Flash](docs/MODELS.md#deepseek-v41-flash-iq2_xxs-249-gb),
 [GLM-5.3-Flash](docs/MODELS.md#glm-53-flash-ud-q2_k_xl-119-gb),
 [Hy4-flash](docs/MODELS.md#hy4-flash-iq2_siq2_xxs-85-gb), [Hy4.1-flash](docs/MODELS.md#hy41-flash),
@@ -22,88 +29,83 @@ Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.
 and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
 The GGUF types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.8.9.
+## MI50 optimizations in this fork
 
-## Numbers
+The MI50 is a wave64 (gfx906) card without cooperative-matrix support, so the fork concentrates on Vulkan kernels and
+launch-overhead reductions that matter there:
 
-Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same
-file. Neither file fits in VRAM.
+- Coalesced/warp-cooperative GEMV decode paths for Q2_0, Q4_1/Q5_1, IQ1, IQ2, IQ3 and IQ4 GGUF types, plus paired
+  quantized GEMM decode across the remaining quant types. Validation covers the 33-type Vulkan type matrix.
+- Fused Vulkan kernels to cut dispatches: `swiglu_q2`, `gemvq2_silu`, `hc_write_norm`, `rms_norm_streams`, `hc_mix_q`,
+  fused GDN `conv_seq` state/snapshot updates and DeltaNet gates inside the prefill path.
+- MoE prefill improvements: partial `gemmi` tiles skip padded rows, and small dense float GEMMs use a chunked GEMV
+  path so the GPU is not left mostly idle.
+- Prefill attention improvements: direct f16 KV-tile loads, cached QSA mask words with early tile skip, and a
+  streamlined online softmax.
+- Fused kernels were validated against their unfused counterparts bit for bit where applicable, and Qwen4-35B-A3B
+  validation runs kept MTP acceptance at 384/384.
 
-| | RustingStrata | llama.cpp |
-|---|---|---|
-| UD-Q5_K_M (25.2 GiB), decode after a 4K prompt | **80.5 tok/s** | 64.4 |
-| UD-Q5_K_M, prefill of a 4K prompt | **1530 tok/s** | 1118-1122 |
-| UD-Q2_K_XL (11.7 GiB), decode after a 4K prompt | **113.4 tok/s** | 66.5 |
-| UD-Q2_K_XL, prefill of a 4K prompt | 2216 tok/s | ~2236 |
+### MI50 validation snapshot
 
-### Many users at once
+From the latest fork validation runs on the MI50 with Vulkan/RADV, Qwen4-35B-A3B Q4_K_M:
 
-`serve --parallel N` decodes the requests together in one batched forward (CUDA). The table is total decode tok/s on
-the same machine. The load script is `tools/loadtest.py`: N streamed chats at once, 128 reply tokens each, greedy.
+| Workload | Result |
+|---|---:|
+| Prefill, pp 512 | ~342 tok/s |
+| Prefill, pp 4096 | ~818 tok/s |
+| Decode, tg 128 | ~63–66 tok/s |
 
-| Clients | Qwen3-4B, RustingStrata (Q4_K_M) | Qwen3-4B, vLLM 0.33 (bf16) | Qwen3.6-35B-A3B UD-Q5_K_M, RustingStrata |
-|---:|---:|---:|---:|
-| 1 | 91.3 | 36.7 | 49.0 |
-| 4 | 228.1 | 139.9 | 88.9 |
-| 16 | 799.0 | 520.1 | 100.7 |
-| 64 | 1698 | 1688-1765 | 129.3 |
-
-- vLLM runs bf16 weights and RustingStrata runs Q4_K_M, so the Qwen3-4B columns are not like for like.
-- The 27 GB MoE file does not fit on the 12 GB card, so vLLM was not run on it.
-- The MoE column moves by about 30% between runs on this machine.
-
-The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+These are orientation numbers from commit validation runs; real speed depends on context, quant type, MTP settings
+and what else is using the GPU. Upstream NVIDIA benchmark tables remain in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Install
 
-```powershell
-# Windows: installs to %LOCALAPPDATA%\Programs\RustingStrata, adds it to PATH, makes a Start menu entry
-irm https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.ps1 | iex
-```
+Build from source so the MI50 Vulkan optimizations are included:
 
 ```bash
-# Linux x86_64: installs to ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.sh | sh
-
-# Arch Linux (AUR)
-yay -S rustingstrata-bin
-
-# From source (Rust 2024 edition; on Windows install the Visual Studio C++ Build Tools first)
-cargo build --release    # the binary is target/release/rustingstrata
+git clone https://github.com/FirephoenixX02/RustingStrata.git
+cd RustingStrata
+cargo build --release     # binary: target/release/rustingstrata
 ```
 
-Binaries are also on the [releases page](https://github.com/RustingStudio/RustingStrata/releases).
+Requirements: Rust 2024 edition (Rust 1.95 or newer). On Windows install the Visual Studio C++ Build Tools first.
 
-`rustingstrata update` replaces the binary with the newest release. `rustingstrata update --check` only says whether
-one is out, and `serve` prints a line at start when one is. A binary from a package manager (the AUR package) is
-updated with that package manager.
+The upstream install scripts, prebuilt releases and AUR package point at **upstream** RustingStrata and do not contain
+this fork's MI50 optimizations. Likewise, `rustingstrata update` replaces the binary with the newest upstream release;
+skip it (or build from this fork again) if you want to keep the MI50 kernels.
 
 ### GPU requirements
+
+On the MI50, use Vulkan with RADV:
+
+```bash
+rustingstrata serve --model path/to/model.gguf --gpu --backend vulkan
+```
 
 `--gpu` picks CUDA when it loads, else Vulkan. `--backend cuda`, `--backend vulkan` or `--backend hip` chooses one.
 
 | Backend | Needs |
 |---|---|
-| CUDA | An NVIDIA driver with the CUDA NVRTC library. Pascal (sm_61), Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
-| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). |
-| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
+| Vulkan (MI50 target) | Vulkan 1.3 driver with RADV on Linux, subgroup size 64, shaderFloat64. Tested on MI50 32 GB (Radeon Pro VII) with RADV Mesa 26.2.8. |
+| CUDA (inherited) | NVIDIA driver with the CUDA NVRTC library. Pascal (sm_61), Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
+| HIP (inherited, experimental) | ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Upstream targets RDNA here, not the MI50; see [docs/HIP.md](docs/HIP.md). |
 
-- The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
-  use.
-- CUDA 13 dropped Pascal and Volta, so a P40 or a V100 needs the 12.x toolkit. Maxwell and older cards use Vulkan.
-- NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
-  under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
-- A Vulkan driver without one of the features is refused at start, with the list of what it lacks.
-- A user runs Inkling 2 Mini on an Intel Arc B580 with Vulkan.
+- The Vulkan backend is the supported path for this fork. A Vulkan driver missing a required feature is refused at
+  start with the list of what it lacks.
+- `STRATA_VERBOSE=1` prints the driver line, including coherent memory, cooperative matrix and extension support.
+- The CUDA path still needs NVRTC (`libnvrtc.so`, or `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` on Windows). CUDA 13
+  dropped Pascal and Volta, so a P40 or V100 needs the 12.x toolkit. `STRATA_NVRTC` names another library file.
+- Upstream notes on AMD cards, driver switches and known issues are in [docs/AMD.md](docs/AMD.md). That document
+  mostly records upstream reports; this fork's MI50 changes are summarized above.
 
-Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
+Every GPU tried upstream is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
 
 ### Uninstall
 
 Delete the binary and the data folders. The models folder can be large: keep it if other tools use the files.
 
 ```bash
-rm ~/.local/bin/rustingstrata           # AUR: yay -R rustingstrata-bin
+rm ~/.local/bin/rustingstrata           # or wherever you copied the fork binary
 rm -r ~/.cache/rusting_strata           # kernels, calibration, expert profiles
 rm -r ~/.local/share/rusting_strata     # downloaded models, usage stats
 ```
@@ -117,8 +119,8 @@ $d = "$env:LOCALAPPDATA\Programs\RustingStrata"
 [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
 ```
 
-`XDG_CACHE_HOME`, `XDG_DATA_HOME` and `--models-dir` move these folders: delete them where you pointed them. Models
-that the chat page found in the Hugging Face or llama.cpp cache stay there.
+`XDG_CACHE_HOME`, `XDG_DATA_HOME` and `--models-dir` move these folders. Models that the chat page found in the
+Hugging Face or llama.cpp cache stay there.
 
 ## Quick start
 
@@ -136,49 +138,56 @@ With flags:
 ```bash
 M=path/to/model.gguf
 
-rustingstrata serve --gpu --open               # the chat page; it downloads models
-rustingstrata calibrate --model $M --dry-run   # preview what calibrate will measure
-rustingstrata calibrate --model $M             # once per model and machine: finds the fastest settings
-rustingstrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
-rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
-rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
-rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
-rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
+rustingstrata serve --gpu --backend vulkan --open   # the chat page; it downloads models
+rustingstrata calibrate --model $M --dry-run       # preview what calibrate will measure
+rustingstrata calibrate --model $M                 # once per model and machine: finds the fastest settings
+rustingstrata chat --model $M --gpu --backend vulkan    # --think false turns thinking off, --temp 0.7 samples
+rustingstrata generate --model $M --gpu --backend vulkan --prompt "Write a haiku about rivers." -n 128
+rustingstrata serve --model $M --gpu --backend vulkan --addr 127.0.0.1:8080
+rustingstrata serve --model $M --gpu --backend vulkan --pretty --graph --status-interval 250ms
+rustingstrata bench --model $M --gpu --backend vulkan --pp 512,4096 --tg 128
 ```
 
 Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
 usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
 [Spark V1](docs/MODELS.md#sparkv1-10m-a7m) runs on the CPU without extra flags.
 
+For MI50 debugging, `STRATA_VERBOSE=1` shows the selected device and feature support. The AMD testing switches in
+[docs/AMD.md](docs/AMD.md) (for example `STRATA_VK_DP4`, `STRATA_VK_ATTN_BUDGET`, `STRATA_VK_NO_COOP`) apply to the
+Vulkan backend as upstream documents them.
+
 ## Docs
+
+The documentation below is inherited from upstream and may describe NVIDIA or upstream-only setups unless noted.
 
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
 - [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](docs/HOSTING.md): running a server for other people.
 - [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
 - [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
-- [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
+- [BENCHMARKS.md](docs/BENCHMARKS.md): upstream model comparisons against llama.cpp. Older runs are in the
   [benchmark history](docs/README.md#benchmark-history).
-- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
-  AMD notes, the HIP backend.
+- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): tested GPUs, AMD
+  notes and the HIP backend.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
-- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
+- [ROADMAP.md](ROADMAP.md): upstream plans. Ideas from users are welcome.
 
 ## Development
 
 ```bash
 cargo build --release
 cargo test --release      # GPU tests need the model: STRATA_MODEL=path/to/model.gguf
-python -I tools/parity.py $M --extra=--gpu --tag gpu   # agreement with llama.cpp (needs llama-server once)
+python -I tools/parity.py $M --extra="--gpu --backend vulkan" --tag gpu   # agreement with llama.cpp
 ```
 
-CI only builds, so run the tests before a pull request.
-
-The command line is in `src/main.rs`, the HTTP server in `src/serve.rs`, the CPU reference forward in `src/model.rs`
-and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `src/vulkan/` and `src/hip/`.
+Validation of the MI50 fork has focused on the Vulkan kernel tests, the 33-type quant type matrix, fused-vs-unfused
+bit checks and Qwen4-35B-A3B bench/MTP acceptance. The command line is in `src/main.rs`, the HTTP server in
+`src/serve.rs`, the CPU reference forward in `src/model.rs`, the GPU forward in `src/gpu_model.rs` and the Vulkan
+backend (where the MI50 work lives) in `src/vulkan/`. Upstream also has `src/cuda/` and `src/hip/`.
 
 ## License
 
-RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
-including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
-You may not sell RustingStrata itself.
+RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md), copyright Vasyl Trefilov as the original
+author. This fork is distributed under the same license and keeps that attribution. You may use, modify and distribute
+it, including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original
+author. You may not sell RustingStrata itself.
