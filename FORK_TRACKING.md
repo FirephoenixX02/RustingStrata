@@ -11,9 +11,9 @@
 | **Fork repo** | `https://github.com/FirephoenixX02/RustingStrata` (working tree README) |
 | **Upstream** | `https://github.com/RustingStudio/RustingStrata` |
 | **Base / merge-base** | `29d5097c` (`Reuse GPU prompt prefixes and report failed loads, memory errors and disabled drafts`) |
-| **Current local `main`** | `ff9f9364` (code/build tip) + fork-tracking docs |
+| **Current local `main`** | `47cde518` (code/build tip) + fork-tracking docs |
 | **Published `origin/main`** | `11bacfe0` (first 13 Vulkan optimizations) |
-| **Commits ahead of base** | 19 Vulkan + 2 CPU optimization commits + 1 build commit + 7 docs |
+| **Commits ahead of base** | 19 Vulkan + 3 CPU optimization commits + 1 build commit + 8 docs |
 | **Last update** | 2026-12-26 |
 | **Target GPU** | AMD Radeon Pro VII / MI50 (gfx906, RADV Vega20), Vulkan |
 | **Target CPU** | Intel Xeon Gold 6240R (Cascade Lake-SP, 24C/48T, AVX-512/VNNI, 35.75 MiB L3), see Hardware Targets |
@@ -26,10 +26,10 @@ and do not have cooperative-matrix support. They cover quantized GEMV/GEMM decod
 hyper-connections and Gated DeltaNet, fewer/cheaper launches, prefill attention tile improvements, and fused norm+RoPE
 with M-RoPE support.
 
-The fork currently has **29 commits ahead of base**: 19 Vulkan optimizations, 2 CPU optimization commits, 1 build
-commit and 7 fork-tracking/doc commits. The Vulkan commits are validated against the relevant kernel/CPU tests (and
-the first 18 against Qwen4-35B-A3B Q4_K_M bench runs, where MTP draft acceptance remained **384/384**). Commit
-`ff9f9364` was validated by kernel tests only; no GPU benchmark was run because the GPU was busy.
+The fork currently has **31 commits ahead of base**: 19 Vulkan optimizations, 3 CPU optimization commits, 1 build
+commit and 8 fork-tracking/doc commits. The Vulkan commits are validated against the relevant kernel/CPU tests (and
+the first 18 against Qwen4-35B-A3B Q4_K_M bench runs, where MTP draft acceptance remained **384/384**). Commits
+`ff9f9364` and `47cde518` were validated by tests only; no GPU benchmark was run because the GPU was busy.
 
 This fork also targets the **Intel Xeon Gold 6240R** host CPU (the GPU expert worker / CPU MoE side), with the first
 CPU optimizations now committed (`272deafc`, `17553146`) and measured on the Xeon.
@@ -58,9 +58,10 @@ From `lscpu` (2026-12-26):
 
 CPU optimization scope for this fork: CPU expert worker paths and CPU MoE kernels, AVX-512 / AVX-512 VNNI
 vectorization, 24C/48T threading/affinity, L2/L3 cache blocking, and memory-bandwidth-aware streaming for the 6-channel
-DDR4 host. The first commits cover AVX-512VL/VNNI integer dot kernels, VNNI dispatch for K-quants/Q8_0, and Q5_K 8-row
-prefill tiles; threading tests confirm 24 physical cores beat 48 SMT threads on this memory-bound host. Cache
-blocking/streaming and further worker-path work remain open.
+DDR4 host. The CPU commits cover AVX-512VL/VNNI integer dot kernels, VNNI dispatch for K-quants/Q8_0, Q5_K 8-row
+prefill tiles, and the grouped hybrid-prefill path now using 8-row tiles for Q4_K/Q5_K/Q6_K/Q3_K/Q2_K/Q8_0 experts;
+threading tests confirm 24 physical cores beat 48 SMT threads on this memory-bound host. Further cache
+blocking/streaming and worker-path work remain open.
 
 ## Commit Inventory (oldest -> newest)
 
@@ -88,6 +89,7 @@ blocking/streaming and further worker-path work remain open.
 | 20 | `17553146` | `cpu: dispatch VNNI dots and add Q5_K prefill tiles` | Wire explicit VNNI (`vpdpwssd`/`vpdpbusd`) Q4_K/Q5_K/Q6_K/Q8_0 single/4/8-activation kernels into `int_dot`/`int_dot4`/`int_dot8` when AVX-512VL/VNNI is present (`STRATA_VNNI=0` opts out). Align Q5_K AVX2/VNNI dot float order with the scalar and SSSE3 kernels so all paths are bit-identical. Add a Q5_K 8-row prefill tile (`q5k_x8`) used from 12 activations up. | New `vnni_dots_match_avx2_bits` (1/4/8 activations, 2560 and 288 values); `x8_tiles_match_dots` with Q5_K for maddubs/VNNI; all 28 `cpu_moe` tests, `tests/cpu_moe`, `tests/deepseek_synthetic`; Qwen4 bench MTP 384/384, pp512 369.7 tok/s, pp4096 845.2 tok/s, tg128 70.7/66.5 tok/s; `ds_cpu_bench` Q5_K 8-row tile 40.9 vs 49.8 ms at 16 tokens and 64.5 vs 95.0 ms at 32 tokens |
 | 21 | `ff42d613` | `build: raise release codegen-units from 1 to 48` | Use all available compile workers for the release crate: build wall time 4m48s at 136% CPU -> 1m29s at 1256% CPU. | Qwen4 bench unchanged within run-to-run noise: pp512 365.6 -> 365.3 tok/s, pp4096 848.6 -> 847.2 tok/s, tg128 70.3/66.1 -> 70.2/66.1 tok/s |
 | 22 | `ff9f9364` | `vulkan: fuse prefill and M-RoPE q/k norm with rope` | Extend `rms_norm` with M-RoPE section metadata (`mpm/mnt/mny/mnz`, push constants still fit in 128 bytes) and expose `rms_norm_rope_mrope` / `rms_norm_rope_mrope_segments` through `Backend`. Use fused norm+rope for Qwen3.5-style q/k prefill (including per-segment image rows) and M-RoPE decode; keep `kv_store` separate where rope and KV positions can differ. Covers the missing M-RoPE norm+rope fusion from donor `eeba2cad3`. | `norm_rope_and_gate_ops_match_cpu` on Vulkan: new `rms_norm_rope_mrope` (including q_gate stride 160) and `rms_norm_rope_mrope_segments` bit-identical to unfused `rms_norm` + `rope_mrope`/`rope_mrope_segments`; `cargo test --lib` 556 passed (5 unrelated pre-existing failures in CUDA kernel-name/serve progress/model fixture tests). No bench run (GPU busy). |
+| 23 | `47cde518` | `cpu: tile grouped MoE prefill experts` | Use the existing 8-row quantized prefill tiles in `MultiExpertScratch` for grouped hybrid CPU-prefill experts instead of only per-row dot8/dot4. Add `rows_x8_at` for non-contiguous token groups (no activation copy) and apply tiles to gate/up and down rows with the existing thresholds (Q4_K/Q8_0 from 2 tokens, Q6_K/Q3_K/Q2_K from 8, Q5_K from 12), keeping small-batch verify specializations and odd-row tails on the existing path. | `cpu_moe` unit tests 28 passed / 1 ignored (including `rows_x8_at` with non-contiguous order and `MultiExpertScratch` Q4_K/Q5_K/Q6_K cases at 12 and 17 tokens per expert); `tests/cpu_moe` 3 passed / 1 ignored; `tests/deepseek_synthetic` 4 passed / 1 ignored. No GPU bench run (GPU busy). |
 
 ## Current Benchmark Snapshot
 
