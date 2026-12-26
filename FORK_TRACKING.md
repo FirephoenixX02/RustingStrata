@@ -11,9 +11,9 @@
 | **Fork repo** | `https://github.com/FirephoenixX02/RustingStrata` (working tree README) |
 | **Upstream** | `https://github.com/RustingStudio/RustingStrata` |
 | **Base / merge-base** | `29d5097c` (`Reuse GPU prompt prefixes and report failed loads, memory errors and disabled drafts`) |
-| **Current local `main`** | `baab6641` (code tip) + documentation commits `ab9d83b8`, `81989fc4` |
+| **Current local `main`** | `ff42d613` (code/build tip) + fork-tracking docs |
 | **Published `origin/main`** | `11bacfe0` (first 13 Vulkan optimizations) |
-| **Commits ahead of base** | 18 code commits + fork-tracking docs |
+| **Commits ahead of base** | 18 Vulkan + 2 CPU optimization commits + 1 build commit + 5 docs |
 | **Last update** | 2026-12-26 |
 | **Target GPU** | AMD Radeon Pro VII / MI50 (gfx906, RADV Vega20), Vulkan |
 | **Target CPU** | Intel Xeon Gold 6240R (Cascade Lake-SP, 24C/48T, AVX-512/VNNI, 35.75 MiB L3), see Hardware Targets |
@@ -21,15 +21,16 @@
 
 ## Summary
 
-All committed changes are Vulkan kernel or dispatch-path optimizations aimed at gfx906 / MI50-class GPUs, which are
-wave64 and do not have cooperative-matrix support. They cover quantized GEMV/GEMM decode paths, dispatch fusion for
-Qwen4exp hyper-connections and Gated DeltaNet, fewer/cheaper launches, and prefill attention tile improvements.
+The 18 Vulkan commits are kernel or dispatch-path optimizations aimed at gfx906 / MI50-class GPUs, which are wave64
+and do not have cooperative-matrix support. They cover quantized GEMV/GEMM decode paths, dispatch fusion for Qwen4exp
+hyper-connections and Gated DeltaNet, fewer/cheaper launches, and prefill attention tile improvements.
 
-The fork currently has **18 commits ahead of base**, all validated against the relevant kernel tests and Qwen4-35B-A3B
+The fork currently has **26 commits ahead of base**: 18 Vulkan optimizations, 2 CPU optimization commits, 1 build
+commit and 5 fork-tracking/doc commits. All are validated against the relevant kernel/CPU tests and Qwen4-35B-A3B
 Q4_K_M bench runs. MTP draft acceptance remained **384/384** across the bench runs.
 
-This fork also targets the **Intel Xeon Gold 6240R** host CPU (the GPU expert worker / CPU MoE side), with CPU
-optimizations tracked here as they land.
+This fork also targets the **Intel Xeon Gold 6240R** host CPU (the GPU expert worker / CPU MoE side), with the first
+CPU optimizations now committed (`272deafc`, `17553146`) and measured on the Xeon.
 
 ## Hardware Targets
 
@@ -53,9 +54,11 @@ From `lscpu` (2026-12-26):
 | ISA flags | SSE4.2, AVX, AVX2, FMA, BMI1/2, AVX-512 F/DQ/CD/BW/VL, AVX-512 VNNI (no native AVX-512 BF16/FP16) |
 | Other | Microcode 0x5003901; VT-x, hyperthreading |
 
-CPU optimization scope for this fork (future commits): CPU expert worker paths and CPU MoE kernels, AVX-512 /
-AVX-512 VNNI vectorization, 24C/48T threading/affinity, L2/L3 cache blocking, and memory-bandwidth-aware streaming for
-the 6-channel DDR4 host. These CPU changes are **not yet committed**; the inventory below is the current Vulkan set.
+CPU optimization scope for this fork: CPU expert worker paths and CPU MoE kernels, AVX-512 / AVX-512 VNNI
+vectorization, 24C/48T threading/affinity, L2/L3 cache blocking, and memory-bandwidth-aware streaming for the 6-channel
+DDR4 host. The first commits cover AVX-512VL/VNNI integer dot kernels, VNNI dispatch for K-quants/Q8_0, and Q5_K 8-row
+prefill tiles; threading tests confirm 24 physical cores beat 48 SMT threads on this memory-bound host. Cache
+blocking/streaming and further worker-path work remain open.
 
 ## Commit Inventory (oldest -> newest)
 
@@ -79,6 +82,9 @@ the 6-channel DDR4 host. These CPU changes are **not yet committed**; the invent
 | 16 | `50cecd2c` | `vulkan: fuse norm q8 prefill layout and reuse it for hyper-connection GEMMs` | Extend `rms_norm_streams` with `quant_q8` layout and expose `rms_norm_streams_q8`: one launch computes per-stream norms and writes cached q8 rows. Use it for HIP/Vulkan hyper-connection prefill, mark cache key, and pass `SAME_X` to both `down` and `inject` GEMMs so x is quantized once instead of twice. Also pass the llama-numerics specialization constant to fused quant kernels (`rms_norm_streams`, `hc_write_norm`, `hc_mix_q`). | New `rms_norm_streams_q8_matches_unfused_prefill_gemm` bit-identical for norm output and two `SAME_X` Q8_0 GEMMs; `hc_fused_kernels_match_unfused_bits`; bench MTP 384/384, pp512 347.1 tok/s, pp4096 792.6 tok/s, tg128 65.7/62.2 tok/s |
 | 17 | `5b7b0907` | `vulkan: transpose prefill attention K/V tiles to half2 words per lane` | Store shared K/V tile as `[key][j/2][lane]` half2 words so each key dot reads `WPL` conflict-free 32-bit shared words instead of `PER` scalar f16 loads; unpack two values per word. Values keep `tq_idx` order and dot/accumulation order is unchanged. | All `attn_prefill` tests (64/128/256 head dims, QSA mask/tile skip, sink/window, q8 repeatability); bench MTP 384/384, pp512 347.0 tok/s, pp4096 805.8 tok/s (792.6 before), tg128 65.7/62.2 tok/s |
 | 18 | `baab6641` | `vulkan: stage DeltaNet K/Q/V blocks in shared memory` | Port `deltanet_seq` block staging to Vulkan: each workgroup loads a block of up to C tokens of the shared K/Q head and its V rows into shared memory once, instead of every state-row lane reloading K/Q from global memory for every token. Inactive row warps still join staging for uniform barriers; state/output writes are guarded. Arithmetic/token order unchanged. | `deltanet_chunk_matches_steps` bit-identical chunk vs steps for both `ilv` modes (out/state/snapshots 0.00e0), `deltanet_gates_match_ssm_gates`; profile DeltaNet 1273 -> 674 ms; bench MTP 384/384, pp512 353.0 tok/s, pp4096 837.5 tok/s (805.8 before), tg128 66.4/62.7 tok/s |
+| 19 | `272deafc` | `cpu: add 8-activation AVX-512VL dot kernels for K-quants and Q8_0` | Add bit-exact `dot8` paths for Q4_K, Q5_K, Q6_K and Q8_0 so CPU experts decode each weight block once for eight activations instead of twice via `dot4`; selected at runtime for AVX-512VL/VNNI (`STRATA_DOT8=0` opts out). | Extended `dot8_matches_single_dots` (bit-identical to `int_dot`), `multi_expert_scratch_matches_experts_multi_bits` with gl=9/10; `dotn_bench` on Qwen3.6-35B-A3B Q4_K_XL (8 tokens): Q4_K 500 -> 426 ns/row, Q5_K 142 -> 124 ns/row, Q6_K 148 -> 133 ns/row |
+| 20 | `17553146` | `cpu: dispatch VNNI dots and add Q5_K prefill tiles` | Wire explicit VNNI (`vpdpwssd`/`vpdpbusd`) Q4_K/Q5_K/Q6_K/Q8_0 single/4/8-activation kernels into `int_dot`/`int_dot4`/`int_dot8` when AVX-512VL/VNNI is present (`STRATA_VNNI=0` opts out). Align Q5_K AVX2/VNNI dot float order with the scalar and SSSE3 kernels so all paths are bit-identical. Add a Q5_K 8-row prefill tile (`q5k_x8`) used from 12 activations up. | New `vnni_dots_match_avx2_bits` (1/4/8 activations, 2560 and 288 values); `x8_tiles_match_dots` with Q5_K for maddubs/VNNI; all 28 `cpu_moe` tests, `tests/cpu_moe`, `tests/deepseek_synthetic`; Qwen4 bench MTP 384/384, pp512 369.7 tok/s, pp4096 845.2 tok/s, tg128 70.7/66.5 tok/s; `ds_cpu_bench` Q5_K 8-row tile 40.9 vs 49.8 ms at 16 tokens and 64.5 vs 95.0 ms at 32 tokens |
+| 21 | `ff42d613` | `build: raise release codegen-units from 1 to 48` | Use all available compile workers for the release crate: build wall time 4m48s at 136% CPU -> 1m29s at 1256% CPU. | Qwen4 bench unchanged within run-to-run noise: pp512 365.6 -> 365.3 tok/s, pp4096 848.6 -> 847.2 tok/s, tg128 70.3/66.1 -> 70.2/66.1 tok/s |
 
 ## Current Benchmark Snapshot
 
@@ -92,6 +98,7 @@ Qwen4-35B-A3B Uncensored AD-Q4_K_M, Vulkan/RADV on Radeon Pro VII, `bench --gpu`
 | After commit 16 (`50cecd2c`) | 347.1 | 792.6 | 65.7 / 62.2 | 384/384 |
 | After commit 17 (`5b7b0907`) | 347.0 | 805.8 | 65.7 / 62.2 | 384/384 |
 | After commit 18 (`baab6641`) | 353.0 | 837.5 | 66.4 / 62.7 | 384/384 |
+| After CPU commits (`17553146`, `ff42d613`) | 369.7 | 845.2 | 70.7 / 66.5 | 384/384 |
 
 The reference row is the older pre-fusion profile/bench snapshot; expert placement and CPU/GPU scheduling still cause some
 run-to-run variance. All optimization commits kept MTP acceptance at 384/384.
@@ -133,8 +140,30 @@ limited; `STRATA_AVX512=1` is opt-in and was not measured on Intel Xeon.
 |---|---:|---:|
 | tok/s | 47.5 / 49.8 / 48.2 | 11.8 / 11.6 / 10.9 |
 
-A fresh Xeon Gold 6240R baseline (kernel throughput per quant type, thread scaling, and CPU-expert decode GB/s)
-will be recorded here before/after the CPU optimization commits.
+### Xeon Gold 6240R CPU measurements (2026-12-26)
+
+`ds_cpu_bench <types> 24 8` on the Xeon (24 physical cores, 8 tokens/expert). Clocks were varying around 60% of the
+4.0 GHz maximum and runs have noticeable variance; use these as orientation numbers, not tight benchmarks.
+
+| Quant | 1-thread dot (GB/s) | 1-thread dot4 (ns/row) | Decode separate (ms / GB/s) | Decode fused (ms / GB/s) | Prefill 48x8 (ms / tok-exp/s) |
+|---|---:|---:|---:|---:|---:|
+| Q4_K (VNNI on) | 12.34 | 461 | 1.58 / 53.9 | 1.32 / 64.1 | 21.8 / 17,651 |
+| Q4_K (VNNI off) | 14.10 | 452 | 1.76 / 48.2 | 1.32 / 64.4 | 17.7 / 21,729 |
+| Q5_K (VNNI on) | 13.52 | 471 | 1.70 / 61.2 | 1.53 / 67.9 | 26.5 / 14,518 |
+| Q5_K (VNNI off) | 13.75 | 496 | 1.86 / 55.7 | 1.44 / 72.0 | 26.0 / 14,756 |
+| Q6_K (VNNI on) | 12.93 | 525 | 1.90 / 65.2 | 1.64 / 75.6 | 26.1 / 14,710 |
+| Q6_K (VNNI off) | 13.66 | 505 | 2.11 / 58.6 | 1.69 / 73.3 | 25.4 / 15,119 |
+| Q8_0 (VNNI on) | 18.02 | 643 | 1.96 / 82.0 | 1.78 / 89.9 | 23.8 / 16,144 |
+| Q8_0 (VNNI off) | 13.70 | 734 | 2.23 / 71.8 | 1.90 / 84.4 | 23.7 / 16,199 |
+
+- **VNNI** improves the single/4-activation kernels and most decode rows (e.g. Q8_0 1-thread dot 13.70 -> 18.02 GB/s,
+  Q8_0 decode 2.23 -> 1.96 ms), while prefill with 8 tokens/expert is dominated by memory bandwidth and stays near flat.
+  End-to-end Qwen4 is similarly GPU/bandwidth-bound, so the CPU commit is neutral-to-small-positive there.
+- **Q5_K 8-row tile** (`matvec_rows`): 8 tokens/expert 28.0 vs 26.2 ms (tile slower, so it is gated to `n >= 12`),
+  16 tokens 40.9 vs 49.8 ms, 32 tokens 64.5 vs 95.0 ms, 64 tokens 125.0 vs 187.3 ms.
+- **Thread scaling:** 24 physical cores beat 48 SMT threads: `ds_cpu_bench Q5_K` prefill 26.5 vs 33.3 ms, fused
+  decode 1.53 vs 1.99 ms; Qwen4 bench `--threads 24` vs `--threads 48`: pp512 369.7 vs 370.5 tok/s, pp4096 845.2 vs
+  843.0 tok/s, tg128 70.7/66.5 vs 66.3/62.2 tok/s. Keep the default physical-core count.
 
 ## Deferred / Not Ported
 
@@ -236,6 +265,15 @@ Representative targeted kernel tests:
 STRATA_TEST_BACKENDS=vulkan cargo test --release --offline --test kernels -- --nocapture <test-name>
 ```
 
+CPU tests and microbenchmark:
+
+```bash
+cargo test --release --offline --lib cpu_moe::tests -- --nocapture
+cargo test --release --offline --test cpu_moe -- --nocapture
+cargo test --release --offline --test deepseek_synthetic -- --nocapture
+target/release/examples/ds_cpu_bench Q4_K,Q5_K,Q6_K,Q8_0 24 8
+```
+
 Key test names:
 
 - `vulkan_type_matrix`, `gemv_partial_superblocks_and_q2_0`, `int8_gemm_dense_matches_reference`
@@ -251,6 +289,8 @@ Key test names:
 - `deltanet_chunk_matches_steps`, `deltanet_gates_match_ssm_gates`
 - `hc_up_mix_q_matches_gemv_then_hc_mix_q`
 - `rms_norm_streams_q8_matches_unfused_prefill_gemm`
+- CPU: `vnni_dots_match_avx2_bits`, `x8_tiles_match_dots`, `dot8_matches_single_dots`,
+  `int_dots_match_dequant`, `group_rows_match_single_dots`, `multi_expert_scratch_matches_experts_multi_bits`
 
 Bench command:
 
