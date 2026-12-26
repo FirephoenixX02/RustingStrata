@@ -88,29 +88,50 @@ void main() {
         uint mword = live && hm ? p.qm.v[mrow + (k0 >> 7u)] : ~0u;
         bool masked = hm && mword != ~0u;
         bool allvis = (!hm || mword == ~0u) && p.win <= 0 && k0 + BK - 1u <= last_q;
-        if (live && mword != 0u) for (uint r = 0; r < BK; r++) {
-            if (!allvis) {
+        if (live && mword != 0u) {
+            if (allvis) for (uint r = 0; r < BK; r++) {
+                uint wb = r * WROW + lane;
+                float s = 0.0;
+                [[unroll]] for (uint w = 0; w < WPL; w++) {
+                    vec2 kv = unpackHalf2x16(skw[wb + 32u * w]);
+                    s += qv[2u * w] * kv.x;
+                    s += qv[2u * w + 1u] * kv.y;
+                }
+                s = W64 ? warp_sum(s) : subgroupAdd(s);
+                float c, e;
+                if (first) { c = 0.0; e = 1.0; m = s; }
+                else if (s > m) { c = expf_(m - s); e = 1.0; m = s; }
+                else { c = 1.0; e = expf_(s - m); }
+                l = first ? e : fma(l, c, e);
+                first = false;
+                [[unroll]] for (uint w = 0; w < WPL; w++) {
+                    vec2 vv = unpackHalf2x16(svw[wb + 32u * w]);
+                    acc[2u * w] = fma(e, vv.x, acc[2u * w] * c);
+                    acc[2u * w + 1u] = fma(e, vv.y, acc[2u * w + 1u] * c);
+                }
+            }
+            else for (uint r = 0; r < BK; r++) {
                 uint k = k0 + r;
                 if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (masked && ((mword >> ((k >> 2) & 31u)) & 1u) == 0u)) continue;
-            }
-            uint wb = r * WROW + lane;
-            float s = 0.0;
-            [[unroll]] for (uint w = 0; w < WPL; w++) {
-                vec2 kv = unpackHalf2x16(skw[wb + 32u * w]);
-                s += qv[2u * w] * kv.x;
-                s += qv[2u * w + 1u] * kv.y;
-            }
-            s = W64 ? warp_sum(s) : subgroupAdd(s);
-            float c, e;
-            if (first) { c = 0.0; e = 1.0; m = s; }
-            else if (s > m) { c = expf_(m - s); e = 1.0; m = s; }
-            else { c = 1.0; e = expf_(s - m); }
-            l = first ? e : fma(l, c, e);
-            first = false;
-            [[unroll]] for (uint w = 0; w < WPL; w++) {
-                vec2 vv = unpackHalf2x16(svw[wb + 32u * w]);
-                acc[2u * w] = fma(e, vv.x, acc[2u * w] * c);
-                acc[2u * w + 1u] = fma(e, vv.y, acc[2u * w + 1u] * c);
+                uint wb = r * WROW + lane;
+                float s = 0.0;
+                [[unroll]] for (uint w = 0; w < WPL; w++) {
+                    vec2 kv = unpackHalf2x16(skw[wb + 32u * w]);
+                    s += qv[2u * w] * kv.x;
+                    s += qv[2u * w + 1u] * kv.y;
+                }
+                s = W64 ? warp_sum(s) : subgroupAdd(s);
+                float c, e;
+                if (first) { c = 0.0; e = 1.0; m = s; }
+                else if (s > m) { c = expf_(m - s); e = 1.0; m = s; }
+                else { c = 1.0; e = expf_(s - m); }
+                l = first ? e : fma(l, c, e);
+                first = false;
+                [[unroll]] for (uint w = 0; w < WPL; w++) {
+                    vec2 vv = unpackHalf2x16(svw[wb + 32u * w]);
+                    acc[2u * w] = fma(e, vv.x, acc[2u * w] * c);
+                    acc[2u * w + 1u] = fma(e, vv.y, acc[2u * w + 1u] * c);
+                }
             }
         }
     }
