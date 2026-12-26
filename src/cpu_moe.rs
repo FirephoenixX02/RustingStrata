@@ -2581,22 +2581,24 @@ mod avx2 {
         }
     }
 
-    /// `super::rows_x8` for Q4_K, Q5_K, Q6_K, Q3_K, Q2_K and Q8_0 (false for another type); `V` as in `k16_x8`.
+    /// `super::rows_x8` for Q4_K, Q5_K, Q6_K, Q3_K, Q2_K and Q8_0 (false for another type); `V` as in `k16_x8`,
+    /// with activation `t` supplied by `xq_at` so callers need not copy a group's activations.
     #[inline(always)]
-    pub fn rows_x8<const V: bool>(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
+    pub fn rows_x8_at<'a, F: Fn(usize) -> &'a [Q8K], const V: bool>(
+        ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32],
+    ) -> bool {
         macro_rules! go { ($repack:path, $bb:expr, $tb:expr, $kern:ident $(, $g:expr)*) => {{
-            let n = xq.len();
             let mut tile = vec![0u8; rb / $bb * $tb];
             for (g, o) in o.chunks_exact_mut(8 * n).enumerate() {
                 $repack(&w[8 * g * rb..8 * (g + 1) * rb], rb, &mut tile);
                 let mut put = |t: usize, v: [f32; 8]| for (r, v) in v.into_iter().enumerate() { o[r * n + t] = v * sc; };
                 let mut t = 0;
                 while t + 4 <= n {
-                    let v = $kern::<4, V $(, {$g})*>(&tile, [&xq[t][..], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
+                    let v = $kern::<4, V $(, {$g})*>(&tile, [xq_at(t), xq_at(t + 1), xq_at(t + 2), xq_at(t + 3)]);
                     for (u, v) in v.into_iter().enumerate() { put(t + u, v); }
                     t += 4;
                 }
-                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(&tile, [&xq[t][..]])[0]); }
+                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(&tile, [xq_at(t)])[0]); }
             }
             true
         }}; }
@@ -2938,10 +2940,14 @@ mod avx2 {
         vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m dot4_q2_0 dot4_iq4xs);
 
         /// The 8-row prefill tiles with VNNI `vpdpbusd`.
-        pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
+        pub fn rows_x8_at<'a, F: Fn(usize) -> &'a [Q8K]>(
+            ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32],
+        ) -> bool {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-            unsafe fn k(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool { super::rows_x8::<true>(ty, w, rb, xq, sc, o) }
-            unsafe { k(ty, w, rb, xq, sc, o) }
+            unsafe fn k<'a, F: Fn(usize) -> &'a [Q8K]>(
+                ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32],
+            ) -> bool { super::rows_x8_at::<F, true>(ty, w, rb, n, xq_at, sc, o) }
+            unsafe { k(ty, w, rb, n, xq_at, sc, o) }
         }
     }
 
@@ -4800,12 +4806,37 @@ pub const Q8_X8_BLOCK: usize = 288;
 /// also in a binary built for x86-64-v3. False when the binary has no AVX2 kernel, `ty` is another type, or
 /// STRATA_Q4K_X8=0 (off for all types): then the caller takes its usual path.
 pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
+    rows_x8_at(ty, w, rb, xq.len(), |t| xq[t].as_slice(), sc, o)
+}
+
+/// `rows_x8` with activation `t` supplied by `xq_at`, so grouped multi-expert prefill can tile only one expert's
+/// tokens without copying its activations.
+pub fn rows_x8_at<'a, F: Fn(usize) -> &'a [Q8K]>(ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32]) -> bool {
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
-        return if avx2::has_avx512_vl() { avx2::vl::rows_x8(ty, w, rb, xq, sc, o) } else { avx2::rows_x8::<false>(ty, w, rb, xq, sc, o) };
+        return if avx2::has_avx512_vl() { avx2::vl::rows_x8_at(ty, w, rb, n, xq_at, sc, o) } else { avx2::rows_x8_at::<F, false>(ty, w, rb, n, xq_at, sc, o) };
     }
-    let _ = (ty, w, rb, xq, sc, o);
+    let _ = (ty, w, rb, n, xq_at, sc, o);
     false
+}
+
+/// From how many activations the 8-row tile is used (None: not for this type), matching `deepseek/mat.rs`.
+fn rows_x8_min(ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::Q4K | GgmlType::Q8_0 => Some(2),
+        GgmlType::Q5K => Some(12),
+        GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K => Some(8),
+        _ => None,
+    }
+}
+
+/// Run the 8-row tile on as many leading rows of `out` (rows of `n` values) as it can take (multiples of 8) and
+/// return how many rows it wrote; 0 when the tile does not apply. `data` starts at row 0 of `out`.
+fn tile_rows<'a, F: Fn(usize) -> &'a [Q8K]>(ty: GgmlType, data: &[u8], rb: usize, n: usize, xq_at: &F, sc: f32, out: &mut [f32]) -> usize {
+    let rows = out.len() / n;
+    let whole = rows / 8 * 8;
+    if whole == 0 || rows_x8_min(ty).is_none_or(|min| n < min) { return 0; }
+    if rows_x8_at(ty, &data[..whole * rb], rb, n, |t| xq_at(t), sc, &mut out[..whole * n]) { whole } else { 0 }
 }
 
 /// y = t · x for every row, using the integer kernel when the type has one.
@@ -5613,6 +5644,24 @@ impl MultiExpertScratch {
                             }
                         }
                     }
+                } else if rows_x8_min(gate.ty).is_some_and(|min| gl >= min) {
+                    let draw_rows = |t: &Tensor, r0: usize, r1: usize, base: *mut f32| {
+                        if r0 >= r1 { return; }
+                        let xq_at = |j: usize| xq[gtoks[j]].as_slice();
+                        let done = {
+                            let o = unsafe { std::slice::from_raw_parts_mut(base, (r1 - r0) * gl) };
+                            tile_rows(t.ty, &t.data[r0 * rbg..], rbg, gl, &xq_at, t.scale, o)
+                        };
+                        for r in r0 + done..r1 {
+                            let row = &t.data[r * rbg..(r + 1) * rbg];
+                            let o = unsafe { std::slice::from_raw_parts_mut(base.add((r - r0) * gl), gl) };
+                            row_group(row, gtoks, xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, xqf_slice)), None);
+                        }
+                    };
+                    let g1 = r_end.min(ff);
+                    if r_start < g1 { draw_rows(&ge, r_start, g1, unsafe { tp.0.add(2 * ff * at + r_start * gl) }); }
+                    let u0 = r_start.max(ff);
+                    if u0 < r_end { draw_rows(&ue, u0 - ff, r_end - ff, unsafe { tp.0.add(2 * ff * at + u0 * gl) }); }
                 } else {
                     for r in r_start..r_end {
                         let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
@@ -5708,7 +5757,11 @@ impl MultiExpertScratch {
                         }
                     }
                 } else {
-                    for r in r_start..r_end {
+                    let done = {
+                        let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r_start * gl), (r_end - r_start) * gl) };
+                        tile_rows(de.ty, &de.data[r_start * rbd..], rbd, gl, &|j| &act[j * act_blocks..(j + 1) * act_blocks], de.scale, o)
+                    };
+                    for r in r_start + done..r_end {
                         let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
                         row_group_with(&de.data[r * rbd..(r + 1) * rbd], gl, |j| &act[j * act_blocks..(j + 1) * act_blocks], o, de.scale, dd, dd4, dd8, None, dd16);
                     }
@@ -6037,23 +6090,32 @@ mod tests {
             #[cfg(target_feature = "avx2")]
             {
                 let mut o = vec![0f32; rows * n];
-                assert!(avx2::rows_x8::<false>(ty, &w, rb, &xq, 0.5, &mut o));
+                assert!(avx2::rows_x8_at::<_, false>(ty, &w, rb, n, |t| xq[t].as_slice(), 0.5, &mut o));
                 runs.push(("maddubs", o));
+                let order = [3usize, 0, 5, 1, 4, 2];
+                let mut o = vec![0f32; rows * n];
+                assert!(avx2::rows_x8_at::<_, false>(ty, &w, rb, n, |t| xq[order[t]].as_slice(), 0.5, &mut o));
+                runs.push(("maddubs-at", o));
                 if avx2::has_avx512_vl() {
                     let mut o = vec![0f32; rows * n];
-                    assert!(avx2::vl::rows_x8(ty, &w, rb, &xq, 0.5, &mut o));
+                    assert!(avx2::vl::rows_x8_at(ty, &w, rb, n, |t| xq[t].as_slice(), 0.5, &mut o));
                     runs.push(("vnni", o));
+                    let mut o = vec![0f32; rows * n];
+                    assert!(avx2::vl::rows_x8_at(ty, &w, rb, n, |t| xq[order[t]].as_slice(), 0.5, &mut o));
+                    runs.push(("vnni-at", o));
                 }
             }
             for (k, o) in &runs {
+                let order = [3usize, 0, 5, 1, 4, 2];
+                let xs: [&[Q8K]; 6] = if *k == "maddubs-at" || *k == "vnni-at" { std::array::from_fn(|t| xq[order[t]].as_slice()) } else { std::array::from_fn(|t| xq[t].as_slice()) };
                 for r in 0..rows {
                     let row = &w[r * rb..(r + 1) * rb];
-                    let v4 = dot4(row, [&xq[0], &xq[1], &xq[2], &xq[3]]);
+                    let v4 = dot4(row, [xs[0], xs[1], xs[2], xs[3]]);
                     for t in 0..4 { assert_eq!(o[r * n + t].to_bits(), (v4[t] * 0.5).to_bits(), "{} {k}: int_dot4, row {r} token {t}", ty.name()); }
                     for t in 0..n {
-                        let (got, want) = (o[r * n + t], scalar(row, &xq[t]) * 0.5);
+                        let (got, want) = (o[r * n + t], scalar(row, xs[t]) * 0.5);
                         assert_eq!(got.to_bits(), want.to_bits(), "{} {k}: scalar, row {r} token {t}", ty.name());
-                        let id = dot(row, &xq[t]) * 0.5;
+                        let id = dot(row, xs[t]) * 0.5;
                         assert_eq!(got.to_bits(), id.to_bits(), "{} {k}: int_dot, row {r} token {t}", ty.name());
                     }
                 }
@@ -6996,6 +7058,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (tag, gty, gid, dty, did) in [
             ("iq4xs_q4k", GgmlType::IQ4XS, 23u32, GgmlType::Q4K, 12u32),
+            ("q4k_q4k", GgmlType::Q4K, 12u32, GgmlType::Q4K, 12u32),
             ("q5k_q6k", GgmlType::Q5K, 13u32, GgmlType::Q6K, 14u32),
         ] {
             let path = dir.join(format!("{tag}.gguf"));
@@ -7005,7 +7068,7 @@ mod tests {
             let ne = m.cfg.n_embd;
             let mut dec_scratch = DecodeExpertScratch::new();
             let mut multi_scratch = MultiExpertScratch::new();
-            let all_hs: Vec<Vec<f32>> = (0..10)
+            let all_hs: Vec<Vec<f32>> = (0..17)
                 .map(|t| (0..ne).map(|i| ((i * 19 + t * 43 + 7) % 101) as f32 / 50.0 - 1.0).collect())
                 .collect();
 
@@ -7029,6 +7092,9 @@ mod tests {
             ];
             cases.push((0..9).map(|t| vec![(1, 0.5 + t as f32 * 0.01), (2, 0.5)]).collect());
             cases.push((0..10).map(|t| vec![(0, 0.3), (3, 0.7 - t as f32 * 0.01)]).collect());
+            // 12 and 17 tokens per expert exercise the Q5_K/Q6_K 8-row tile threshold and odd token tails.
+            cases.push((0..12).map(|t| vec![(1, 0.4 + t as f32 * 0.01), (2, 0.6)]).collect());
+            cases.push((0..17).map(|t| vec![(0, 0.25), (3, 0.75 - t as f32 * 0.01)]).collect());
             for sels in &cases {
                 let hs = &all_hs[..sels.len()];
                 let want = experts_multi(&m, 0, hs, sels);
