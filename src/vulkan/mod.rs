@@ -1163,7 +1163,19 @@ impl Vk {
         }
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         let has_kv = kc != 0 || (kvt != 0 && v != 0);
-        self.run("rms_norm", &[self.0.llama, 0, 1, has_kv as u32], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64), &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
+        self.run("rms_norm", &[self.0.llama, 0, 1, has_kv as u32], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64), &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt, &0u32, &0u32, &0u32, &0u32])
+    }
+    /// rms_norm plus M-RoPE rotation, without a K/V store; see rms_norm.comp.
+    fn rope_rows_mrope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize,
+                       step: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        let [mt, my, mz, _] = sections.map(|v| v as u32);
+        let period = sections.iter().sum::<usize>() as u32;
+        ensure!(period > 0 && period < 1 << 16 && [mt, my, mz].iter().all(|&v| v < 1 << 16), "rms_norm_rope_mrope: sections {sections:?}");
+        let mask = inc.iter().enumerate().fold(0u32, |m, (i, &v)| m | ((v as u32) << i));
+        let ts = (base as f64).powf(-2.0 / n_rot as f64);
+        self.run("rms_norm", &[self.0.llama, 0, 1, 0], [rows, 1, 1],
+            &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64), &(per as u32), &(n_rot as u32),
+              &0u64, &0u64, &0u64, &0u64, &0u64, &(period | mask << 16), &mt, &my, &mz])
     }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
@@ -1897,7 +1909,7 @@ impl Backend for Vk {
         self.rms_norm_q(x, x_stride, w, out, out_stride, n, rows, eps, 0, 0)
     }
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
+        self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64, &0u32, &0u32, &0u32, &0u32])
     }
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
         let fuse = xq != 0 && n % 32 == 0 && hc > 0;
@@ -1924,6 +1936,19 @@ impl Backend for Vk {
     }
     fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
         self.rope_rows(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, v, kc, vc, 0)
+    }
+    fn rms_norm_rope_mrope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize,
+                           n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        self.rope_rows_mrope(x, x_stride, w, out, n, rows, eps, per, n_rot, pos, base, sections, inc)
+    }
+    fn rms_norm_rope_mrope_segments(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, eps: f32, per: usize,
+                                    n_rot: usize, segs: &[(usize, usize, [bool; 4])], pos: u64, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
+        for (k, &(a, len, inc)) in segs.iter().enumerate() {
+            let xa = x + (4 * a * per * x_stride) as u64;
+            let oa = out + (4 * a * per * n) as u64;
+            self.rope_rows_mrope(xa, x_stride, w, oa, n, len * per, eps, per, n_rot, pos + 32 * k as u64, base, sections, inc)?;
+        }
+        Ok(())
     }
     fn kv_rows(&self) -> bool { self.0.llama == 0 }  // attn_decode_llama has no kvt
     fn rms_norm_rope_qk_rows(&self, q: u64, q_stride: usize, qw: u64, qo: u64, nh: usize, k: u64, kw: u64, ko: u64, nkv: usize, hd: usize, eps: f32, n_rot: usize,

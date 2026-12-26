@@ -5622,6 +5622,15 @@ impl<'a> GpuModel<'a> {
                     if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
                                                            hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
+                    } else if use_rope && self.rope_offset == 0 && self.mrope && kw == 0 && c.mrope_sections.is_some() {
+                        let sec = c.mrope_sections.unwrap();
+                        g.batch(&mut || {
+                            g.rms_norm_rope_mrope(p("qg"), qs, qn.ptr, p("q"), hd, nt * nh, eps, nh, c.n_rot,
+                                                  self.mrope_buf.addr(), c.rope_base, sec, [true; 4])?;
+                            g.rms_norm_rope_mrope(p("kraw"), hd, kn.ptr, p("k"), hd, nt * nkv, eps, nkv, c.n_rot,
+                                                  self.mrope_buf.addr(), c.rope_base, sec, [true; 4])
+                        })?;
+                        g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     } else {
                         g.batch(&mut || {
                             g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;

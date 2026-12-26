@@ -511,6 +511,24 @@ pub trait Backend: Send {
     }
     /// `rms_norm_rope` of the k heads (`per` per token), then `kv_store` of them and v (rows of n, like out).
     fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()>;
+    /// `rms_norm` then `rope_interleaved` with M-RoPE positions: `pos` holds four [position, _] pairs (the first of
+    /// each axis for a segment), and axes marked in `inc` advance one per token.
+    fn rms_norm_rope_mrope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize,
+                           n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        self.rms_norm(x, x_stride, w, out, n, n, rows, eps)?;
+        self.rope_interleaved(out, n, rows, per, n_rot, pos, base, sections, inc)
+    }
+    /// `rms_norm_rope_mrope` per segment of `mrope_segments` (`pos` holds each segment's four [position, _] pairs,
+    /// 32 bytes apart), matching `rope_mrope_segments` token by token.
+    fn rms_norm_rope_mrope_segments(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, eps: f32, per: usize,
+                                    n_rot: usize, segs: &[(usize, usize, [bool; 4])], pos: u64, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
+        for (k, &(a, len, inc)) in segs.iter().enumerate() {
+            let xa = x + (4 * a * per * x_stride) as u64;
+            let oa = out + (4 * a * per * n) as u64;
+            self.rms_norm_rope_mrope(xa, x_stride, w, oa, n, len * per, eps, per, n_rot, pos + 32 * k as u64, base, sections, inc)?;
+        }
+        Ok(())
+    }
     /// `rms_norm_rope` of the q heads (`qrows` rows, `qper` per token), then `rms_norm_rope_kv` of the k heads (rows of n).
     fn rms_norm_rope_qk(&self, q: u64, q_stride: usize, qw: u64, qo: u64, qrows: usize, qper: usize, k: u64, kw: u64, ko: u64, krows: usize, kper: usize,
                         n: usize, eps: f32, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {

@@ -1151,13 +1151,27 @@ impl GpuModel<'_> {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
+                    let mrope = match (&self.pf_mrope, c.mrope_sections, &self.pf_mrope_buf) {
+                        (Some((segs, _)), Some(sec), Some(buf)) => Some((segs, sec, buf.addr())),
+                        _ => None,
+                    };
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
-                    g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
+                    if let (true, Some((segs, sec, buf))) = (use_rope, &mrope) {
+                        g.rms_norm_rope_mrope_segments(at(l.a), qs, qn.ptr, at(l.b), hd, eps, nh, c.n_rot, segs, *buf, c.rope_base, *sec)?;
+                    } else if use_rope {
+                        g.rms_norm_rope(at(l.a), qs, qn.ptr, at(l.b), hd, t * nh, eps, nh, c.n_rot, rope, c.rope_base)?;
+                    } else {
+                        g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
+                    }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
-                    g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
-                    if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
+                    if let (true, Some((segs, sec, buf))) = (use_rope, &mrope) {
+                        g.rms_norm_rope_mrope_segments(kraw, hd, kn.ptr, kk, hd, eps, nkv, c.n_rot, segs, *buf, c.rope_base, *sec)?;
+                    } else if use_rope {
+                        g.rms_norm_rope(kraw, hd, kn.ptr, kk, hd, t * nkv, eps, nkv, c.n_rot, rope, c.rope_base)?;
+                    } else {
+                        g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
+                    }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output

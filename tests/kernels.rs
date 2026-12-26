@@ -1274,6 +1274,20 @@ fn norm_rope_and_gate_ops_match_cpu() {
         assert_eq!(down::<f32>(gpu, &d6), down::<f32>(gpu, &d4), "rms_norm_rope_qk q");
         assert_eq!(down::<f32>(gpu, &d7), down::<f32>(gpu, &d5), "rms_norm_rope_qk k");
         for i in 0..2 { assert_eq!(down::<u16>(gpu, &c2[i + 2]), down::<u16>(gpu, &c2[i]), "rms_norm_rope_qk cache {i}"); }
+        // rms_norm_rope_mrope == rms_norm then rope_mrope, with a q_gate row stride (160) and M-RoPE segments.
+        let mstep = up(gpu, &mpos.map(|p| [p, 0]).concat());
+        let dxm = up(gpu, &x[..4 * 160]);
+        let (n1, n2) = (gpu.zeros::<f32>(4 * hd).unwrap(), gpu.zeros::<f32>(4 * hd).unwrap());
+        gpu.rms_norm(dxm.addr(), 160, dw.addr(), n1.addr(), hd, hd, 4, 1e-6).unwrap();
+        gpu.rope_mrope(n1.addr(), hd, 4, 2, n_rot, mstep.addr(), 1e7, sec).unwrap();
+        gpu.rms_norm_rope_mrope(dxm.addr(), 160, dw.addr(), n2.addr(), hd, 4, 1e-6, 2, n_rot, mstep.addr(), 1e7, sec, [true; 4]).unwrap();
+        assert_eq!(down::<f32>(gpu, &n2), down::<f32>(gpu, &n1), "rms_norm_rope_mrope");
+        let xm = up(gpu, &x[..2 * n * 160]);
+        let (s1, s2) = (gpu.zeros::<f32>(2 * n * hd).unwrap(), gpu.zeros::<f32>(2 * n * hd).unwrap());
+        gpu.rms_norm(xm.addr(), 160, dw.addr(), s1.addr(), hd, hd, 2 * n, 1e-6).unwrap();
+        rusting_strata::backend::rope_mrope_segments(gpu, s1.addr(), hd, 2, &segs, step.addr(), n_rot, 1e7, sec).unwrap();
+        gpu.rms_norm_rope_mrope_segments(xm.addr(), 160, dw.addr(), s2.addr(), hd, 1e-6, 2, n_rot, &segs, step.addr(), 1e7, sec).unwrap();
+        assert_eq!(down::<f32>(gpu, &s2), down::<f32>(gpu, &s1), "rms_norm_rope_mrope_segments");
 
         // norm_gate over 4 heads of 128.
         let z = xs(4 * hn + 3)[3..].to_vec();

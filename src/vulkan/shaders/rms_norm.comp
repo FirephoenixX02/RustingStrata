@@ -5,10 +5,12 @@ layout(local_size_x = 256) in;
 // null, out is then rotated as rope_neox does (row r = a head of token r / per). With res not null, x += res first.
 // With kc not null, out and v (rows of n) are then stored as kv_store does. With kvt not null (step_batch), token
 // r / per is a row of its own sequence at position step[2 (r / per)], and with v not null it stores into the caches
-// at kvt[2 (r / per)] and kvt[2 (r / per) + 1].
+// at kvt[2 (r / per)] and kvt[2 (r / per) + 1]. With mpm != 0, `mpm`, `mnt`, `mny`, `mnz` describe M-RoPE as
+// rope_neox's period/mask/nt/ny/nx fields: positions are the four [position, _] pairs at step and axes marked in the
+// mask advance by one a token.
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(push_constant) uniform P { F32 x; F32 w; F32 o; U32 q; uint xs; uint os; uint n; float eps; I32 step; TS_T ts; uint per; uint n_rot; F32 res;
-                                   F32 v; U16 kc; U16 vc; U64 kvt; } p;
+                                   F32 v; U16 kc; U16 vc; U64 kvt; uint mpm; uint mnt; uint mny; uint mnz; } p;
 // The host compiles only the parts a call uses (all on by default): a plain norm then carries no rope, kv store or residual code.
 layout(constant_id = 1) const bool HAS_RES = true;
 layout(constant_id = 2) const bool HAS_ROPE = true;
@@ -50,8 +52,15 @@ void main() {
     float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
     if (HAS_ROPE && uint64_t(p.step) != 0) {
         h = p.n_rot / 2;
-        POS_T pos = POS_T(uint64_t(p.kvt) != 0 ? p.step.v[2 * (r / p.per)] : p.step.v[0] + int(r / p.per));
+        uint tok = r / p.per, period = p.mpm & 0xffffu, mmask = p.mpm >> 16;
+        POS_T pos0 = POS_T(uint64_t(p.kvt) != 0 ? p.step.v[2 * tok] : p.step.v[0] + int(tok));
         for (uint i = gl_LocalInvocationID.x; i < h; i += 256) {
+            POS_T pos = pos0;
+            if (period != 0u) {
+                uint j = i % period, axis = j % 3u;
+                if (j / 3u >= (axis == 0u ? p.mnt : axis == 1u ? p.mny : p.mnz)) axis = 3u;
+                pos = POS_T(p.step.v[2 * axis] + int(((mmask >> axis) & 1u) * tok));
+            }
             float sn, cs, a = p.x.v[xo + i] * sc * p.w.v[i], b = p.x.v[xo + i + h] * sc * p.w.v[i + h];
             rope_cs(pos, p.ts, i, sn, cs);
             p.o.v[oo + i] = a * cs - b * sn;
