@@ -2203,6 +2203,11 @@ mod avx2 {
             let mut sumf = [0f32; T];
             let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 144);
             for (i, b) in row.chunks_exact(144).take(nb).enumerate() {
+                if i + 1 < nb {
+                    let next = row.as_ptr().add((i + 1) * 144);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                }
                 let (sc, mn) = unpack_k4_sm(&b[4..16]);
                 let mut sumi = [_mm256_setzero_si256(); T];
                 for j in 0..4 {
@@ -2582,23 +2587,33 @@ mod avx2 {
     }
 
     /// `super::rows_x8` for Q4_K, Q5_K, Q6_K, Q3_K, Q2_K and Q8_0 (false for another type); `V` as in `k16_x8`,
-    /// with activation `t` supplied by `xq_at` so callers need not copy a group's activations.
+    /// with activation `t` supplied by `xq_at` so callers need not copy a group's activations, and a caller-owned
+    /// tile buffer reused across row groups and calls.
     #[inline(always)]
-    pub fn rows_x8_at<'a, F: Fn(usize) -> &'a [Q8K], const V: bool>(
-        ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32],
+    pub fn rows_x8_at_tile<'a, F: Fn(usize) -> &'a [Q8K], const V: bool>(
+        ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
     ) -> bool {
         macro_rules! go { ($repack:path, $bb:expr, $tb:expr, $kern:ident $(, $g:expr)*) => {{
-            let mut tile = vec![0u8; rb / $bb * $tb];
-            for (g, o) in o.chunks_exact_mut(8 * n).enumerate() {
-                $repack(&w[8 * g * rb..8 * (g + 1) * rb], rb, &mut tile);
+            let need = rb / $bb * $tb;
+            if tile.len() < need { tile.resize(need, 0); }
+            let groups = o.len() / (8 * n);
+            for g in 0..groups {
+                if g + 1 < groups {
+                    let next = unsafe { w.as_ptr().add(8 * (g + 1) * rb) };
+                    for r in 0..8 {
+                        unsafe { _mm_prefetch(next.add(r * rb) as *const i8, _MM_HINT_T0); }
+                    }
+                }
+                $repack(&w[8 * g * rb..8 * (g + 1) * rb], rb, &mut tile[..need]);
+                let o = &mut o[g * 8 * n..(g + 1) * 8 * n];
                 let mut put = |t: usize, v: [f32; 8]| for (r, v) in v.into_iter().enumerate() { o[r * n + t] = v * sc; };
                 let mut t = 0;
                 while t + 4 <= n {
-                    let v = $kern::<4, V $(, {$g})*>(&tile, [xq_at(t), xq_at(t + 1), xq_at(t + 2), xq_at(t + 3)]);
+                    let v = $kern::<4, V $(, {$g})*>(&tile[..need], [xq_at(t), xq_at(t + 1), xq_at(t + 2), xq_at(t + 3)]);
                     for (u, v) in v.into_iter().enumerate() { put(t + u, v); }
                     t += 4;
                 }
-                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(&tile, [xq_at(t)])[0]); }
+                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(&tile[..need], [xq_at(t)])[0]); }
             }
             true
         }}; }
@@ -2726,6 +2741,12 @@ mod avx2 {
             let mut sumf = [0f32; T];
             let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 176);
             for (i, b) in row.chunks_exact(176).take(nb).enumerate() {
+                if i + 1 < nb {
+                    let next = row.as_ptr().add((i + 1) * 176);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(128) as *const i8, _MM_HINT_T0);
+                }
                 let (sc, mn) = unpack_k4_sm(&b[4..16]);
                 let qh = ld(b, 16);
                 let mut sumi = [_mm256_setzero_si256(); T];
@@ -2767,6 +2788,13 @@ mod avx2 {
             let m4 = _mm256_set1_epi8(0xF);
             let mut sumf = [0f32; T];
             for (i, b) in row.chunks_exact(210).enumerate() {
+                if (i + 2) * 210 <= row.len() {
+                    let next = row.as_ptr().add((i + 1) * 210);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(128) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(192) as *const i8, _MM_HINT_T0);
+                }
                 let sc = |g: usize| b[192 + g] as i8 as i32;
                 let mut sumi = [_mm256_setzero_si256(); T];
                 for n in 0..2 {
@@ -2940,14 +2968,14 @@ mod avx2 {
         vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m dot4_q2_0 dot4_iq4xs);
 
         /// The 8-row prefill tiles with VNNI `vpdpbusd`.
-        pub fn rows_x8_at<'a, F: Fn(usize) -> &'a [Q8K]>(
-            ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32],
+        pub fn rows_x8_at_tile<'a, F: Fn(usize) -> &'a [Q8K]>(
+            ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
         ) -> bool {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
             unsafe fn k<'a, F: Fn(usize) -> &'a [Q8K]>(
-                ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32],
-            ) -> bool { super::rows_x8_at::<F, true>(ty, w, rb, n, xq_at, sc, o) }
-            unsafe { k(ty, w, rb, n, xq_at, sc, o) }
+                ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32], tile: &mut Vec<u8>,
+            ) -> bool { super::rows_x8_at_tile::<F, true>(ty, w, rb, n, xq_at, sc, o, tile) }
+            unsafe { k(ty, w, rb, n, xq_at, sc, o, tile) }
         }
     }
 
@@ -2978,6 +3006,11 @@ mod avx2 {
             let mut sumf = [0f32; T];
             let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 144);
             for (i, b) in row.chunks_exact(144).take(nb).enumerate() {
+                if i + 1 < nb {
+                    let next = row.as_ptr().add((i + 1) * 144);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                }
                 let (sc, mn) = unpack_k4_sm(&b[4..16]);
                 let mut sumi = [_mm256_setzero_si256(); T];
                 for j in 0..4 {
@@ -3010,6 +3043,12 @@ mod avx2 {
             let mut sumf = [0f32; T];
             let nb = xq.iter().map(|x| x.len()).min().unwrap_or(0).min(row.len() / 176);
             for (i, b) in row.chunks_exact(176).take(nb).enumerate() {
+                if i + 1 < nb {
+                    let next = row.as_ptr().add((i + 1) * 176);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(128) as *const i8, _MM_HINT_T0);
+                }
                 let (sc, mn) = unpack_k4_sm(&b[4..16]);
                 let qh = ld(b, 16);
                 let mut sumi = [_mm256_setzero_si256(); T];
@@ -3047,6 +3086,13 @@ mod avx2 {
             let m4 = _mm256_set1_epi8(0xF);
             let mut sumf = [0f32; T];
             for (i, b) in row.chunks_exact(210).enumerate() {
+                if (i + 2) * 210 <= row.len() {
+                    let next = row.as_ptr().add((i + 1) * 210);
+                    _mm_prefetch(next as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(128) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.add(192) as *const i8, _MM_HINT_T0);
+                }
                 let sc = |g: usize| b[192 + g] as i8 as i32;
                 let mut sumi = [_mm256_setzero_si256(); T];
                 for n in 0..2 {
@@ -4809,12 +4855,22 @@ pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &
     rows_x8_at(ty, w, rb, xq.len(), |t| xq[t].as_slice(), sc, o)
 }
 
+thread_local! {
+    /// Reused per rayon/worker thread: row groups for one matrix share its block layout, and the tile is an
+    /// L1/L2-sized scratch buffer rather than part of the result.
+    static X8_TILE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// `rows_x8` with activation `t` supplied by `xq_at`, so grouped multi-expert prefill can tile only one expert's
-/// tokens without copying its activations.
+/// tokens without copying its activations. The repack tile stays in a per-thread scratch buffer.
 pub fn rows_x8_at<'a, F: Fn(usize) -> &'a [Q8K]>(ty: GgmlType, w: &[u8], rb: usize, n: usize, xq_at: F, sc: f32, o: &mut [f32]) -> bool {
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
-        return if avx2::has_avx512_vl() { avx2::vl::rows_x8_at(ty, w, rb, n, xq_at, sc, o) } else { avx2::rows_x8_at::<F, false>(ty, w, rb, n, xq_at, sc, o) };
+        return X8_TILE.with(|t| {
+            let mut tile = t.borrow_mut();
+            if avx2::has_avx512_vl() { avx2::vl::rows_x8_at_tile(ty, w, rb, n, xq_at, sc, o, &mut tile) }
+            else { avx2::rows_x8_at_tile::<F, false>(ty, w, rb, n, xq_at, sc, o, &mut tile) }
+        });
     }
     let _ = (ty, w, rb, n, xq_at, sc, o);
     false
@@ -5551,8 +5607,10 @@ impl MultiExpertScratch {
         #[cfg(target_feature = "avx2")]
         let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
 
-        let ch_gu: usize = if hs.len() <= 4 { 128 } else { 32 };
-        let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
+        // Prefill groups with many tokens stay on a 64-row chunk: longer contiguous weight streams per worker, while
+        // the small verify batches keep shorter chunks for work stealing.
+        let ch_gu: usize = if hs.len() <= 4 { 128 } else if hs.len() >= 32 { 64 } else { 32 };
+        let ch_dn: usize = if hs.len() <= 4 { 128 } else if hs.len() >= 32 { 64 } else { 32 };
         let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
         let act_blocks = ff.div_ceil(256);
 
@@ -6089,19 +6147,20 @@ mod tests {
             let mut runs: Vec<(&str, Vec<f32>)> = vec![];
             #[cfg(target_feature = "avx2")]
             {
+                let mut tile = Vec::new();
                 let mut o = vec![0f32; rows * n];
-                assert!(avx2::rows_x8_at::<_, false>(ty, &w, rb, n, |t| xq[t].as_slice(), 0.5, &mut o));
+                assert!(avx2::rows_x8_at_tile::<_, false>(ty, &w, rb, n, |t| xq[t].as_slice(), 0.5, &mut o, &mut tile));
                 runs.push(("maddubs", o));
                 let order = [3usize, 0, 5, 1, 4, 2];
                 let mut o = vec![0f32; rows * n];
-                assert!(avx2::rows_x8_at::<_, false>(ty, &w, rb, n, |t| xq[order[t]].as_slice(), 0.5, &mut o));
+                assert!(avx2::rows_x8_at_tile::<_, false>(ty, &w, rb, n, |t| xq[order[t]].as_slice(), 0.5, &mut o, &mut tile));
                 runs.push(("maddubs-at", o));
                 if avx2::has_avx512_vl() {
                     let mut o = vec![0f32; rows * n];
-                    assert!(avx2::vl::rows_x8_at(ty, &w, rb, n, |t| xq[t].as_slice(), 0.5, &mut o));
+                    assert!(avx2::vl::rows_x8_at_tile(ty, &w, rb, n, |t| xq[t].as_slice(), 0.5, &mut o, &mut tile));
                     runs.push(("vnni", o));
                     let mut o = vec![0f32; rows * n];
-                    assert!(avx2::vl::rows_x8_at(ty, &w, rb, n, |t| xq[order[t]].as_slice(), 0.5, &mut o));
+                    assert!(avx2::vl::rows_x8_at_tile(ty, &w, rb, n, |t| xq[order[t]].as_slice(), 0.5, &mut o, &mut tile));
                     runs.push(("vnni-at", o));
                 }
             }
@@ -7068,7 +7127,7 @@ mod tests {
             let ne = m.cfg.n_embd;
             let mut dec_scratch = DecodeExpertScratch::new();
             let mut multi_scratch = MultiExpertScratch::new();
-            let all_hs: Vec<Vec<f32>> = (0..17)
+            let all_hs: Vec<Vec<f32>> = (0..33)
                 .map(|t| (0..ne).map(|i| ((i * 19 + t * 43 + 7) % 101) as f32 / 50.0 - 1.0).collect())
                 .collect();
 
@@ -7092,9 +7151,11 @@ mod tests {
             ];
             cases.push((0..9).map(|t| vec![(1, 0.5 + t as f32 * 0.01), (2, 0.5)]).collect());
             cases.push((0..10).map(|t| vec![(0, 0.3), (3, 0.7 - t as f32 * 0.01)]).collect());
-            // 12 and 17 tokens per expert exercise the Q5_K/Q6_K 8-row tile threshold and odd token tails.
+            // 12, 17 and 33 tokens per expert exercise the Q5_K/Q6_K tile thresholds, odd token tails and the
+            // 64-row prompt-prefill chunking.
             cases.push((0..12).map(|t| vec![(1, 0.4 + t as f32 * 0.01), (2, 0.6)]).collect());
             cases.push((0..17).map(|t| vec![(0, 0.25), (3, 0.75 - t as f32 * 0.01)]).collect());
+            cases.push((0..33).map(|t| vec![(2, 0.35 + t as f32 * 0.005), (1, 0.65)]).collect());
             for sels in &cases {
                 let hs = &all_hs[..sels.len()];
                 let want = experts_multi(&m, 0, hs, sels);
